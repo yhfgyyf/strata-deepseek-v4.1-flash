@@ -1,5 +1,6 @@
 #include "runtime_internal.hpp"
 #include "strata/models/deepseek41/adaptive_verification.hpp"
+#include "strata/models/deepseek41/fused_moe.hpp"
 #include "expert_pipeline.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/prefill/ledger_scope.hpp"
@@ -15,6 +16,10 @@ namespace strata::models::deepseek41 {
 namespace {
 std::atomic<bool> target_greedy_enabled{true};
 std::atomic<bool> state_copy_enabled{true};
+bool fast_tx_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_FAST_TX");return !(v&&v[0]=='0');}();
+    return on;
+}
 constexpr char prefix_magic[16]="STRATA-DS41-P04";
 void write_bytes(std::ostream& out,const void* data,uint64_t size) {
     out.write(static_cast<const char*>(data),size);if(!out)throw std::runtime_error("DeepSeek prefix write");
@@ -59,6 +64,8 @@ struct Session::Impl::Snapshot {
     std::vector<float> last_logits;
     std::vector<double> routing_heat;
     std::vector<double> peer_routing_heat;
+    bool prefix_bounded=false;
+    int snap_begin=0,snap_count=128;
 };
 Session::Impl::Impl(Runtime::Impl& r) : runtime(r),work(*r.work),capture(r.options.capture_directory) {
     capture.stages=r.options.capture_stages;
@@ -183,6 +190,307 @@ void Session::Impl::load_boundary(int count,int64_t start) {
 }
 Session::Session(Runtime::Impl& runtime):impl_(std::make_unique<Impl>(runtime)){}
 Session::~Session(){if(impl_){std::lock_guard<std::mutex> lock(impl_->runtime.execution_mutex);--impl_->runtime.active_sessions;impl_.reset();}}
+bool Session::Impl::encoder_layer_major_pair(const std::vector<int>& ids,int64_t s0,int n0,int64_t s1,int n1,bool is_last_pair) {
+    auto& r=runtime;const auto stream=r.stream.value;
+    const char* env=std::getenv("STRATA_DS41_LAYER_MAJOR_PREFILL");
+    if(env&&env[0]=='0')return false;
+    if(!ced||peer||capture.enabled()||r.options.arithmetic!=Arithmetic::production||!r.options.compact_workspace||
+       !r.options.prefill_expert_lookahead||!r.options.pinned_experts||!fused_moe_enabled()||!fused_moe_bf16()||
+       n0<fused_moe_min_tokens()||n1<fused_moe_min_tokens()||n0>work.max_tokens||n1>work.max_tokens)return false;
+    for(int l=0;l<20;++l){
+        const auto& f=r.experts->format(l);
+        if(!fused_moe_supported(f.gu_type,f.d_type))return false;
+    }
+    if(!index_select_topk_enabled()||!work.engram_input||!work.expert_ahead[2]||!work.candidate_blocks||
+       !work.block_scores||!work.block_sort.temporary||work.max_bf_input_cols<8192+5120)return false;
+    const uint64_t nmax=static_cast<uint64_t>(std::max(n0,n1));
+    const int split_tok=static_cast<int>(nmax/2);
+    const int64_t h_elems=int64_t(nmax)*20480;
+    const int64_t half0=int64_t(split_tok)*20480;
+    const int64_t half1=h_elems-half0;
+    const uint64_t b0_bytes=uint64_t(n0)*5120*4;
+    const uint64_t hc0_bytes=uint64_t(n0)*(4+4+16)*4;
+    const uint64_t pre1_bytes=uint64_t(n1)*4*4;
+    const uint64_t rows0_bytes=uint64_t(n0)*6*4;
+    const uint64_t wts0_bytes=uint64_t(n0)*6*4;
+    const uint64_t gs1_bytes=uint64_t(n1)*512*8;
+    const auto align256=[](uint64_t v){return (v+255)&~uint64_t(255);};
+
+    // Zero-VRAM-overhead aliasing onto workspace buffers that are strictly idle during encoder layers 0..19
+    // under production + fused_moe + index_select_topk + idle engram_pipeline:
+    //  1) branch0 (<=160 MiB)        -> [work.logits .. work.expert_down + 5120*2304) (~175.6 MiB contiguous)
+    //  2) x0_bf16 (<=80 MiB)         -> work.bf_input + max_tokens*8192 (112 MiB upper slice; encoder max col=8192)
+    //  3) gs1/hc0/pre1/rows0/wts0    -> work.candidate_blocks (64 MiB; only used at layer >= 20)
+    //  4) h_bf16_lo (<=160 MiB)      -> [work.block_scores .. block_sort.temporary + cap) (~184 MiB; layer 20 / fallback sort only)
+    //  5) h_bf16_hi (<=160 MiB)      -> [work.engram_input .. expert_ahead[2] + 5120*2304) (~163.5 MiB; idle during pair)
+    const auto p_logits=reinterpret_cast<uintptr_t>(work.logits);
+    const auto p_dequant=reinterpret_cast<uintptr_t>(work.dequant);
+    const auto p_eg=reinterpret_cast<uintptr_t>(work.expert_gate);
+    const auto p_eu=reinterpret_cast<uintptr_t>(work.expert_up);
+    const auto p_ed=reinterpret_cast<uintptr_t>(work.expert_down);
+    const auto p_ed_end=p_ed+uint64_t(5120)*2304*sizeof(uint16_t);
+    if(!(p_logits<p_dequant && p_dequant<p_eg && p_eg<p_eu && p_eu<p_ed &&
+         p_ed_end-p_logits>=b0_bytes && p_ed_end-p_logits<=(256ull<<20)))return false;
+
+    const uint64_t cand_bytes=uint64_t(work.max_tokens)*2048*sizeof(int32_t);
+    const uint64_t slots0_bytes=uint64_t(n0)*6*4;
+    const uint64_t rids0_bytes=uint64_t(n0)*6*4;
+    const uint64_t meta_bytes=align256(gs1_bytes)+align256(hc0_bytes)+align256(pre1_bytes)+
+                              align256(rows0_bytes)+align256(slots0_bytes)+align256(wts0_bytes)+align256(rids0_bytes);
+    if(cand_bytes<meta_bytes)return false;
+    // Check both chunks' BF16 parts fit in work.q (max_tokens * 32768 * 4 bytes).
+    if(uint64_t(n0+n1)*6*5120*2>uint64_t(work.max_tokens)*32768*4)return false;
+
+    const auto p_scores=reinterpret_cast<uintptr_t>(work.scores);
+    const auto p_bs=reinterpret_cast<uintptr_t>(work.block_scores);
+    const auto p_bs_end=reinterpret_cast<uintptr_t>(work.block_sort.temporary)+work.block_sort_capacity;
+    if(!(p_scores<p_bs && p_bs_end>p_bs && p_bs_end-p_bs>=uint64_t(half0)*2 && p_bs_end-p_bs<=work.index_gpu_bytes))return false;
+
+    const auto p_eng=reinterpret_cast<uintptr_t>(work.engram_input);
+    const auto p_ea0=reinterpret_cast<uintptr_t>(work.expert_ahead[0]);
+    const auto p_ea2=reinterpret_cast<uintptr_t>(work.expert_ahead[2]);
+    const auto p_ea_end=p_ea2+uint64_t(5120)*2304*sizeof(uint16_t);
+    if(!(p_eng<p_ea0 && p_ea0<p_ea2 && p_ea_end-p_eng>=uint64_t(half1)*2 &&
+         p_ea_end-p_eng<=uint64_t(work.max_tokens)*6144*2+3*uint64_t(5120)*2304*2+4096))return false;
+
+    int64_t* const orig_gs=work.global_slots;
+    const bool dual_h_bf16=[]{const char* v=std::getenv("STRATA_DS41_DUAL_H_BF16");return !(v&&v[0]=='0');}();
+    struct Guard {
+        int64_t*& gs_ref;int64_t* orig_gs;Runtime::Impl& rt;uint16_t*& hbf_ref;bool& qbf_ref;bool prefetch_on=false;
+        ~Guard(){
+            gs_ref=orig_gs;
+            hbf_ref=nullptr;
+            qbf_ref=false;
+            if(prefetch_on)rt.cancel_expert_prefetch();
+        }
+    } guard{work.global_slots,orig_gs,r,active_h_bf16,attn_derope_in_qbf,false};
+
+    auto* branch0=work.logits;
+    auto* x0_bf16=work.bf_input+uint64_t(work.max_tokens)*8192;
+    auto* h_bf16_lo=reinterpret_cast<uint16_t*>(work.block_scores);
+    auto* h_bf16_hi=work.engram_input;
+    uint8_t* cand_raw=reinterpret_cast<uint8_t*>(work.candidate_blocks);
+    uint64_t cur=0;
+    auto take=[&](uint64_t sz){uint8_t* p=cand_raw+cur;cur+=align256(sz);return p;};
+    auto* gs1=reinterpret_cast<int64_t*>(take(gs1_bytes));
+    auto* hc0=reinterpret_cast<float*>(take(hc0_bytes));
+    auto* pre1=reinterpret_cast<float*>(take(pre1_bytes));
+    auto* rows0=reinterpret_cast<int32_t*>(take(rows0_bytes));
+    auto* slots0=reinterpret_cast<int32_t*>(take(slots0_bytes));
+    auto* weights0=reinterpret_cast<float*>(take(wts0_bytes));
+    auto* rids0=reinterpret_cast<int32_t*>(take(rids0_bytes));
+
+    prefill::LedgerScope pair_trace(r.options.trace,"ds41.encoder.layer_major_pair");
+    const std::vector<int> c0_ids(ids.begin()+s0,ids.begin()+s0+n0);
+    const std::vector<int> c1_ids(ids.begin()+s1,ids.begin()+s1+n1);
+    auto make_mask=[&](int count,int64_t start){
+        std::vector<uint8_t> mask(count);
+        for(const auto& image:images)for(int64_t p=std::max(start,image.begin);p<std::min(start+count,image.begin+image.tokens());++p)mask[p-start]=1;
+        return mask;
+    };
+    std::array<std::shared_ptr<EngramBatch>,2> tickets;
+    // Submit Engram hashes sequentially on history (exact same order as chunk-major).
+    if(engram_lookahead){
+        if(lookahead_start!=s0||engram_lookahead->generation!=generation||lookahead_after.position!=s0+n0)
+            throw std::runtime_error("DeepSeek Engram stale lookahead in layer-major");
+        history=lookahead_after;tickets[0]=std::move(engram_lookahead);lookahead_start=-1;
+    }else{
+        auto q0=engram_hash(engram_hash_spec(r.model),r.model.token_map(),c0_ids,make_mask(n0,s0),history);
+        history=q0.after;tickets[0]=r.engram->submit(std::move(q0),generation,false);
+    }
+    {
+        auto q1=engram_hash(engram_hash_spec(r.model),r.model.token_map(),c1_ids,make_mask(n1,s1),history);
+        history=q1.after;tickets[1]=r.engram->submit(std::move(q1),generation,false);
+    }
+    prefetch_engram(ids,s1+n1);
+
+    auto init_embed=[&](const std::vector<int>& cids,int64_t start,uint16_t* dst_bf16=nullptr){
+        std::vector<uint8_t> mask(cids.size());std::vector<float> values;
+        for(int id:cids)if(id<0||id>=129280)throw std::out_of_range("DeepSeek token ID");
+        for(const auto& image:images){
+            const int64_t begin=std::max<int64_t>(start,image.begin),end=std::min<int64_t>(start+cids.size(),image.begin+image.tokens());
+            if(begin>=end)continue;
+            if(values.empty())values.resize(cids.size()*5120);
+            for(int64_t p=begin;p<end;++p){mask[p-start]=1;std::memcpy(values.data()+(p-start)*5120,image.values.data()+(p-image.begin)*5120,5120*4);}
+        }
+        gpu_check(cudaMemcpyAsync(work.ids,cids.data(),cids.size()*sizeof(int),cudaMemcpyHostToDevice,stream));
+        gpu_check(cudaMemcpyAsync(work.image,mask.data(),mask.size(),cudaMemcpyHostToDevice,stream));
+        if(!values.empty())gpu_check(cudaMemcpyAsync(work.image_values,values.data(),values.size()*4,cudaMemcpyHostToDevice,stream));
+        const auto& embedding=r.weights->at("token_embd.weight");
+        if(dst_bf16){
+            gpu_check(init_residual_bf16_gpu(embedding.data,embedding.type,work.ids,work.image_values,work.image,dst_bf16,work.pre,cids.size(),stream));
+        }else{
+            gpu_check(init_residual_gpu(embedding.data,embedding.type,work.ids,work.image_values,work.image,work.h,work.pre,cids.size(),stream));
+            r.round(work.h,int64_t(cids.size())*20480);
+        }
+    };
+    auto run_eng=[&](int layer,int count,std::shared_ptr<EngramBatch>& tk,uint16_t* dst_bf16=nullptr){
+        prefill::LedgerScope et(r.options.trace,"ds41.engram");
+        const auto before=std::chrono::steady_clock::now();
+        const int which=layer==1?0:1;
+        const auto& data=tk->wait();
+        const double wait=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count();
+        counters.engram_wait_ms+=wait;counters.engram_layer_wait_ms[which]+=wait;
+        const uint64_t row=r.model.engram_row_bytes();
+        if(data.size()!=uint64_t(count)*48*row)throw std::runtime_error("Engram packed batch size");
+        gpu_check(cudaMemcpy2DAsync(work.engram_packed,24*row,data.data()+which*24*row,48*row,24*row,count,cudaMemcpyHostToDevice,stream));
+        gpu_check(dequant_round_bf16_gpu(work.engram_packed,r.model.engram_type(),work.engram_emb,int64_t(count)*6144,stream));
+        r.matmul(r.tensor(layer,"engram_wkv"),work.engram_emb,work.engram_kv,count,work);
+        const bool folded=r.model.ple_engram();
+        if(dst_bf16){
+            gpu_check(engram_gate_hbf16_gpu(dst_bf16,work.engram_kv,static_cast<const float*>(r.tensor(layer,folded?"engram_gate":"engram_q").data),
+                folded?nullptr:static_cast<const float*>(r.tensor(layer,"engram_k").data),work.image,count,5120,stream));
+        }else{
+            gpu_check(engram_gate_bf16_gpu(work.h,work.engram_kv,static_cast<const float*>(r.tensor(layer,folded?"engram_gate":"engram_q").data),
+                folded?nullptr:static_cast<const float*>(r.tensor(layer,"engram_k").data),work.image,count,5120,stream));
+        }
+    };
+
+    auto* h0_bf16=reinterpret_cast<uint16_t*>(work.h);
+    auto* h1_bf16=h0_bf16+uint64_t(work.max_tokens)*20480;
+    const int64_t h1_elems=int64_t(n1)*20480;
+    const int64_t lo1=std::min(h1_elems,half0), hi1=h1_elems-lo1;
+    if(dual_h_bf16){
+        // Both chunks live side-by-side in BF16 inside work.h (335.5 MB + 335.5 MB = 671 MB): zero swap!
+        init_embed(c1_ids,s1,h1_bf16);
+        gpu_check(cudaMemcpyAsync(pre1,work.pre,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
+        init_embed(c0_ids,s0,h0_bf16);
+    }else{
+        // Init chunk 1 first and stash in h_bf16_lo/hi + pre1; then init chunk 0 live in work.h + work.pre.
+        init_embed(c1_ids,s1);
+        gpu_check(float_to_bf16_gpu(work.h,h_bf16_lo,lo1,stream));
+        if(hi1>0)gpu_check(float_to_bf16_gpu(work.h+lo1,h_bf16_hi,hi1,stream));
+        gpu_check(cudaMemcpyAsync(pre1,work.pre,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
+        init_embed(c0_ids,s0);
+    }
+
+    const uint64_t ep0=++batch_epoch, ep1=++batch_epoch;
+    uint64_t idx_ep0=0, idx_ep1=0;
+    int idx_src0=-1, idx_src1=-1;
+
+    // Single lookahead prefetch across encoder layers 0..19 for BOTH chunks!
+    r.begin_expert_prefetch(0,20,counters);
+    guard.prefetch_on=true;
+
+    std::array<int,385> offsets0{}, offsets1{};
+    for(int layer=0;layer<20;++layer){
+        const std::string label=r.options.trace?"ds41.encoder.layer."+std::to_string(layer):"";
+        prefill::LedgerScope ltrace(r.options.trace,label.c_str());
+        check_cancel();
+
+        // --- Chunk 0: Attention + Shared + Route ---
+        active_h_bf16=dual_h_bf16?h0_bf16:nullptr;
+        work.global_slots=orig_gs;
+        batch_epoch=ep0;index_epoch=idx_ep0;index_source=idx_src0;
+        if(!images.empty())image_mask(n0,s0);
+        else gpu_check(cudaMemsetAsync(work.image,0,n0,stream));
+        if(layer==1||layer==14)run_eng(layer,n0,tickets[0],active_h_bf16);
+        attention_input(layer,n0);
+        attention(layer,n0,s0);
+        idx_ep0=index_epoch;idx_src0=index_source;
+        attention_output(layer,n0,false);
+        r.route_group_prefill(layer,n0,work,rows0,slots0,weights0,rids0,offsets0);
+        r.shared_moe_prefill(layer,n0,work,branch0);
+        gpu_check(fused_moe_quantize(work.x,n0,x0_bf16,stream));
+        // Save chunk 0 hc (pre, post, comb); swap h only in legacy FP32 mode.
+        gpu_check(cudaMemcpyAsync(hc0,work.pre,uint64_t(n0)*4*4,cudaMemcpyDeviceToDevice,stream));
+        gpu_check(cudaMemcpyAsync(hc0+uint64_t(n0)*4,work.post,uint64_t(n0)*4*4,cudaMemcpyDeviceToDevice,stream));
+        gpu_check(cudaMemcpyAsync(hc0+uint64_t(n0)*8,work.comb,uint64_t(n0)*16*4,cudaMemcpyDeviceToDevice,stream));
+        if(!dual_h_bf16){
+            gpu_check(swap_float_bf16_gpu(work.h,h_bf16_lo,half0,stream));
+            gpu_check(swap_float_bf16_gpu(work.h+half0,h_bf16_hi,half1,stream));
+        }
+        gpu_check(cudaMemcpyAsync(work.pre,pre1,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
+
+        // --- Chunk 1: Attention + Shared + Route ---
+        active_h_bf16=dual_h_bf16?h1_bf16:nullptr;
+        work.global_slots=gs1;
+        batch_epoch=ep1;index_epoch=idx_ep1;index_source=idx_src1;
+        if(!images.empty())image_mask(n1,s1);
+        else gpu_check(cudaMemsetAsync(work.image,0,n1,stream));
+        if(layer==1||layer==14)run_eng(layer,n1,tickets[1],active_h_bf16);
+        attention_input(layer,n1);
+        attention(layer,n1,s1);
+        idx_ep1=index_epoch;idx_src1=index_source;
+        attention_output(layer,n1,false);
+        r.route_group_prefill(layer,n1,work,work.group_rows,work.group_slots,work.group_weights,work.route_ids,offsets1);
+        r.shared_moe_prefill(layer,n1,work,work.branch);
+        gpu_check(fused_moe_quantize(work.x,n1,work.group_x,stream));
+
+        // --- Shared Routed MoE across BOTH chunks (each cold expert fetched ONCE over PCIe!) ---
+        r.moe_dual_prefill(layer,n0,n1,x0_bf16,work.group_x,
+                           rows0,slots0,weights0,rids0,offsets0,branch0,
+                           work.group_rows,work.group_slots,work.group_weights,work.route_ids,offsets1,work.branch,work,counters);
+        if(is_last_pair)r.experts->encoder_layer_done(layer,stream,counters);
+
+        // --- Fused Combine + hc_post for BOTH chunks in one vectorized pass (bit-exact!) ---
+        auto* parts0_bf16=reinterpret_cast<const uint16_t*>(work.q);
+        auto* parts1_bf16=parts0_bf16+uint64_t(n0)*6*5120;
+        gpu_check(cudaMemcpyAsync(pre1,work.pre,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
+        if(dual_h_bf16){
+            gpu_check(dual_combine_hc_post_hbf16_gpu(
+                parts0_bf16,rids0,branch0,hc0+uint64_t(n0)*4,hc0+uint64_t(n0)*8,n0,
+                parts1_bf16,work.route_ids,work.branch,work.post,work.comb,n1,
+                h0_bf16,h1_bf16,6,stream));
+        }else{
+            gpu_check(dual_combine_hc_post_swap_bf16_gpu(
+                parts0_bf16,rids0,branch0,hc0+uint64_t(n0)*4,hc0+uint64_t(n0)*8,n0,
+                parts1_bf16,work.route_ids,work.branch,work.post,work.comb,n1,
+                work.h,h_bf16_lo,h_bf16_hi,split_tok,6,stream));
+        }
+        gpu_check(cudaMemcpyAsync(work.pre,hc0,uint64_t(n0)*4*4,cudaMemcpyDeviceToDevice,stream));
+        counters.encoder_token_layers+=n0+n1;
+    }
+    active_h_bf16=nullptr;
+    r.end_expert_prefetch();
+    guard.prefetch_on=false;
+    work.global_slots=orig_gs;
+
+    // --- CED layer 20 KV-only compression + save_boundary in exact causal order (chunk 0 then chunk 1) ---
+    {
+        prefill::LedgerScope kv_trace(r.options.trace,"ds41.decoder.kv_only");
+        if(dual_h_bf16){
+            auto save_boundary_bf16=[&](const uint16_t* h_bf,int count,int64_t start){
+                const int skip=std::max(0,count-replay_capacity);start+=skip;count-=skip;
+                const int slot=start%replay_capacity,first=std::min(count,replay_capacity-slot);
+                gpu_check(bf16_to_float_gpu(h_bf+int64_t(skip)*20480,boundary_h+int64_t(slot)*20480,int64_t(first)*20480,stream));
+                gpu_check(cudaMemcpyAsync(boundary_pre+slot*4,work.pre+skip*4,int64_t(first)*4*4,cudaMemcpyDeviceToDevice,stream));
+                if(first<count){
+                    gpu_check(bf16_to_float_gpu(h_bf+int64_t(skip+first)*20480,boundary_h,int64_t(count-first)*20480,stream));
+                    gpu_check(cudaMemcpyAsync(boundary_pre,work.pre+(skip+first)*4,int64_t(count-first)*4*4,cudaMemcpyDeviceToDevice,stream));
+                }
+                boundary_end=start+count;boundary_begin=std::max<int64_t>(0,boundary_end-replay_capacity);
+            };
+            save_boundary_bf16(h0_bf16,n0,s0);
+            gpu_check(hc_pre_hbf16_gpu(h0_bf16,work.pre,work.x,5120,n0,stream));
+            gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n0,r.model.geometry().norm_eps,stream));
+            compression(20,n0,s0,true);
+            gpu_check(cudaMemcpyAsync(work.pre,pre1,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
+            save_boundary_bf16(h1_bf16,n1,s1);
+            gpu_check(hc_pre_hbf16_gpu(h1_bf16,work.pre,work.x,5120,n1,stream));
+            gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n1,r.model.geometry().norm_eps,stream));
+            compression(20,n1,s1,true);
+        }else{
+            save_boundary(n0,s0);
+            gpu_check(hc_pre_bf16_gpu(work.h,work.pre,work.x,5120,n0,stream));
+            gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n0,r.model.geometry().norm_eps,stream));
+            compression(20,n0,s0,true);
+            gpu_check(bf16_to_float_gpu(h_bf16_lo,work.h,lo1,stream));
+            if(hi1>0)gpu_check(bf16_to_float_gpu(h_bf16_hi,work.h+lo1,hi1,stream));
+            gpu_check(cudaMemcpyAsync(work.pre,pre1,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
+            save_boundary(n1,s1);
+            gpu_check(hc_pre_bf16_gpu(work.h,work.pre,work.x,5120,n1,stream));
+            gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n1,r.model.geometry().norm_eps,stream));
+            compression(20,n1,s1,true);
+        }
+    }
+    gpu_check(cudaStreamSynchronize(stream));
+    position=s1+n1;encoder_position=position;
+    tokens.insert(tokens.end(),c0_ids.begin(),c0_ids.end());
+    tokens.insert(tokens.end(),c1_ids.begin(),c1_ids.end());
+    return true;
+}
+
 std::vector<float> Session::prefill(const std::vector<int>& ids,bool ced,const std::vector<ImageEmbedding>& images) {
     auto& s=*impl_;auto& r=s.runtime;
     DeviceScope selected(r.device);
@@ -215,8 +523,18 @@ std::vector<float> Session::prefill(const std::vector<int>& ids,bool ced,const s
     {std::lock_guard<std::mutex> lock(r.execution_mutex);
      if(r.decode_raw_cache)r.decode_raw_cache->clear(r.upload.value);
      r.experts->begin_prefill(ids.size()-s.position,r.options.chunk,ced,r.stream.value,s.counters);}
-    for(int64_t start=s.position;start<static_cast<int64_t>(ids.size());start+=r.options.chunk){
+    for(int64_t start=s.position;start<static_cast<int64_t>(ids.size());){
         const int count=std::min<int64_t>(r.options.chunk,ids.size()-start);
+        if(ced && start+count<static_cast<int64_t>(ids.size())){
+            const int64_t s1=start+count;
+            const int n1=std::min<int64_t>(r.options.chunk,ids.size()-s1);
+            const bool last_pair=(s1+n1==static_cast<int64_t>(ids.size()));
+            std::lock_guard<std::mutex> lock(r.execution_mutex);
+            if(s.encoder_layer_major_pair(ids,start,count,s1,n1,last_pair)){
+                start=s1+n1;
+                continue;
+            }
+        }
         std::vector<int> chunk(ids.begin()+start,ids.begin()+start+count);
         const std::string label=r.options.trace?"ds41.encoder.chunk."+std::to_string(start):"";
         prefill::LedgerScope chunk_trace(r.options.trace,label.c_str());
@@ -232,6 +550,7 @@ std::vector<float> Session::prefill(const std::vector<int>& ids,bool ced,const s
         }else if(start+count==static_cast<int64_t>(ids.size()))result=s.logits(count);
         gpu_check(cudaStreamSynchronize(r.stream.value));s.position=start+count;s.encoder_position=s.position;
         s.tokens.insert(s.tokens.end(),chunk.begin(),chunk.end());
+        start+=count;
     }
     s.last_encoder_chunk=false;
     {std::lock_guard<std::mutex> lock(r.execution_mutex);r.experts->finish_prefill(r.stream.value,s.counters);}
@@ -331,6 +650,37 @@ void Session::begin_transaction() {
         for(auto& routes:s.peer->transaction_routes)routes.clear();
     }
 }
+void Session::Impl::begin_prefix_transaction(int max_rows) {
+    auto& s=*this;auto& r=runtime;std::lock_guard<std::mutex> lock(r.execution_mutex);
+    DeviceScope selected(r.device);
+    if(s.transaction_active)throw std::runtime_error("DeepSeek nested transaction");
+    auto snap=std::make_unique<Impl::Snapshot>();snap->position=s.position;snap->encoder=s.encoder_position;snap->decoder=s.decoder_position;
+    snap->routing_heat=r.experts->heat_snapshot();
+    snap->history=s.history;snap->token_count=s.tokens.size();snap->last_logits=s.last_logits;
+    snap->draft_position=s.draft_capture_position;
+    const int begin=int(s.position%128),cnt=std::min(128,std::max(1,max_rows));
+    const int first=std::min(cnt,128-begin),second=cnt-first;
+    snap->prefix_bounded=true;snap->snap_begin=begin;snap->snap_count=cnt;
+    gpu_check(cudaMemcpyAsync(s.snapshot_hidden+int64_t(begin)*15360,s.draft_hidden+int64_t(begin)*15360,uint64_t(first)*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
+    if(second>0)gpu_check(cudaMemcpyAsync(s.snapshot_hidden,s.draft_hidden,uint64_t(second)*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
+    StateCopies copies(state_copy_enabled.load(),r.stream.value);
+    const int row_bytes=r.options.arithmetic==Arithmetic::f32?512*4:528;int owner=0;
+    for(int l=0;l<40;++l){
+        snap->local_position[l]=s.local[l].position;snap->local_count[l]=s.local[l].count;
+        auto* loc=s.local[l].packed?s.local[l].packed:reinterpret_cast<uint8_t*>(s.local[l].values);
+        copies.add(s.snapshot_local+(int64_t(l)*128+begin)*row_bytes,loc+int64_t(begin)*row_bytes,first*row_bytes);
+        if(second>0)copies.add(s.snapshot_local+int64_t(l)*128*row_bytes,loc,second*row_bytes);
+        if(r.model.ownership()[l].owns_global()){
+            auto& g=s.global[l];snap->global_position[l]=g.position;snap->global_rows[l]=g.rows;snap->partial[l]=g.partial;
+            copies.add(s.snapshot_partial+owner*1024,g.partial_kv,512*4);
+            copies.add(s.snapshot_partial+owner*1024+512,g.partial_gate,512*4);++owner;
+        }
+    }
+    copies.flush();
+    s.transaction=std::move(snap);s.transaction_active=true;
+    s.transaction_routes_deferred=r.options.dspark_prefix_commit;
+    for(auto& routes:s.transaction_routes)routes.clear();
+}
 void Session::Impl::capture_partial(int layer,int count,int64_t start) {
     if(!transaction_active||!transaction_routes_deferred)return;
     const int64_t offset=start-transaction->position;
@@ -393,7 +743,9 @@ void Session::commit_verified_prefix(int keep,const std::vector<float>& verified
     ++s.generation;s.index_epoch=s.candidate_epoch=0;s.index_source=-1;
     if(s.engram_ticket){s.engram_ticket->cancel();s.engram_ticket.reset();}
     if(s.engram_lookahead){s.engram_lookahead->cancel();s.engram_lookahead.reset();}s.lookahead_start=-1;
-    copies.flush();gpu_check(cudaStreamSynchronize(r.stream.value));s.commit_routes(keep);
+    copies.flush();
+    if(!fast_tx_enabled()||s.peer)gpu_check(cudaStreamSynchronize(r.stream.value));
+    s.commit_routes(keep);
     // Physical forward/H2D counters include rejected verification work.
     r.experts->adjust_decode(keep,r.stream.value,s.counters);
     if(s.peer){DeviceScope selected_peer(s.peer->runtime.device);s.peer->runtime.experts->adjust_decode(keep,s.peer->runtime.stream.value,s.peer->counters);}
@@ -406,10 +758,19 @@ void Session::rollback_transaction() {
     if(!s.transaction_active)throw std::runtime_error("DeepSeek no transaction");
     const auto& snap=*s.transaction;
     StateCopies copies(state_copy_enabled.load(),r.stream.value);
-    const int bytes=r.options.arithmetic==Arithmetic::f32?128*512*4:128*528;int owner=0;
+    const int bytes=r.options.arithmetic==Arithmetic::f32?128*512*4:128*528;
+    const int row_bytes=r.options.arithmetic==Arithmetic::f32?512*4:528;
+    int owner=0;
+    const bool partial_restore=snap.prefix_bounded;
+    const int first=partial_restore?std::min(snap.snap_count,128-snap.snap_begin):128;
+    const int second=partial_restore?(snap.snap_count-first):0;
     for(int l=0;l<40;++l){
         s.local[l].position=snap.local_position[l];s.local[l].count=snap.local_count[l];
-        copies.add(s.local[l].packed?static_cast<void*>(s.local[l].packed):static_cast<void*>(s.local[l].values),s.snapshot_local+int64_t(l)*bytes,bytes);
+        auto* loc=s.local[l].packed?s.local[l].packed:reinterpret_cast<uint8_t*>(s.local[l].values);
+        if(partial_restore){
+            copies.add(loc+int64_t(snap.snap_begin)*row_bytes,s.snapshot_local+(int64_t(l)*128+snap.snap_begin)*row_bytes,first*row_bytes);
+            if(second>0)copies.add(loc,s.snapshot_local+int64_t(l)*128*row_bytes,second*row_bytes);
+        }else copies.add(loc,s.snapshot_local+int64_t(l)*bytes,bytes);
         if(r.model.ownership()[l].owns_global()){
             auto& g=s.global[l];g.position=snap.global_position[l];g.rows=snap.global_rows[l];g.partial=snap.partial[l];
             copies.add(g.partial_kv,s.snapshot_partial+owner*1024,512*4);
@@ -422,7 +783,10 @@ void Session::rollback_transaction() {
     if(s.peer)s.peer->runtime.experts->restore_heat(snap.peer_routing_heat);
     s.draft_capture_position=snap.draft_position;
     copies.flush();
-    gpu_check(cudaMemcpyAsync(s.draft_hidden,s.snapshot_hidden,128*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
+    if(partial_restore){
+        gpu_check(cudaMemcpyAsync(s.draft_hidden+int64_t(snap.snap_begin)*15360,s.snapshot_hidden+int64_t(snap.snap_begin)*15360,uint64_t(first)*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
+        if(second>0)gpu_check(cudaMemcpyAsync(s.draft_hidden,s.snapshot_hidden,uint64_t(second)*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
+    }else gpu_check(cudaMemcpyAsync(s.draft_hidden,s.snapshot_hidden,128*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
     ++s.generation;s.index_epoch=s.candidate_epoch=0;s.index_source=-1;if(s.engram_ticket)s.engram_ticket->cancel();
     gpu_check(cudaStreamSynchronize(r.stream.value));s.transaction.reset();s.transaction_active=false;s.transaction_routes_deferred=false;
     s.restore_peer();
@@ -588,7 +952,9 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
         }
         std::vector<int> inputs{first};inputs.insert(inputs.end(),proposal.tokens.begin(),proposal.tokens.begin()+count);
         const int64_t base_position=s.position;const auto base_history=s.tokens;
-        begin_transaction();bool active=true;
+        if(s.runtime.options.dspark_prefix_commit&&fast_tx_enabled()&&!s.peer)s.begin_prefix_transaction(int(inputs.size()));
+        else begin_transaction();
+        bool active=true;
         try{
             const auto before=std::chrono::steady_clock::now();auto verified=forward(inputs);
             ++s.counters.verify_calls;s.counters.verify_rows+=inputs.size();

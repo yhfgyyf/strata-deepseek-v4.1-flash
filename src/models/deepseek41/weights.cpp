@@ -24,13 +24,65 @@ bool packed_projection(const std::string& name) {
            suffix=="ffn_gate_shexp.weight" || suffix=="ffn_up_shexp.weight" || suffix=="ffn_down_shexp.weight";
 }
 bool draft_q8_dense(){const char* v=std::getenv("STRATA_DS41_DRAFT_Q8_DENSE");return !(v&&v[0]=='0');}
+bool draft_bf16_to_q8_target(const std::string& name) {
+    return name=="fc.weight" || name=="markov_w1.weight" || name=="markov_w2.weight" ||
+           name.find(".attn_q_b.")!=std::string::npos || name.find(".attn_output_a.")!=std::string::npos ||
+           name.find(".attn_output_b.")!=std::string::npos || name.find(".attn_q_a.")!=std::string::npos ||
+           name.find(".attn_kv.")!=std::string::npos;
+}
+uint16_t f32_to_f16_rn(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int exp = int((x >> 23) & 0xFFu) - 127;
+    const uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 128) return uint16_t(sign | 0x7C00u | (mant ? 0x200u : 0u));
+    if (exp > 15) return uint16_t(sign | 0x7BFFu);
+    if (exp < -14) {
+        if (exp < -24) return uint16_t(sign);
+        const uint32_t m = mant | 0x800000u;
+        const int shift = -exp - 1;
+        const uint32_t half = 1u << (shift - 1);
+        uint32_t q = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (q & 1u))) ++q;
+        return uint16_t(sign | q);
+    }
+    uint32_t q = (uint32_t(exp + 15) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) ++q;
+    return uint16_t(sign | q);
+}
+void quantize_bf16_to_q8_0(const uint16_t* src, uint8_t* dst, uint64_t n_elems) {
+    const uint64_t nb = n_elems / 32;
+    for (uint64_t b = 0; b < nb; ++b) {
+        float vals[32], amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t u = uint32_t(src[b * 32 + i]) << 16;
+            std::memcpy(&vals[i], &u, 4);
+            const float av = std::fabs(vals[i]);
+            if (av > amax) amax = av;
+        }
+        const float d = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = f32_to_f16_rn(d);
+        uint8_t* out = dst + b * 34;
+        std::memcpy(out, &dh, 2);
+        int8_t* qs = reinterpret_cast<int8_t*>(out + 2);
+        for (int i = 0; i < 32; ++i) {
+            const int q = static_cast<int>(std::lround(vals[i] * id));
+            qs[i] = static_cast<int8_t>(std::clamp(q, -127, 127));
+        }
+    }
+}
 int storage_type(const TensorView& v,const std::string& name,Arithmetic arithmetic,const Model& model,bool draft,bool dense_q8) {
     if(draft&&(v.info->type==2||(v.info->type==8&&model.expert(0,0,true).type!=39)))return v.info->type;
-    // The large Q8_0 draft projections stay packed: the draft kernels round d * q to BF16 in registers, the same values
-    // as the BF16 expansion, from half the bytes (STRATA_DS41_DRAFT_Q8_DENSE=0 keeps the expansion).
-    if(draft&&v.info->type==8&&draft_q8_dense()&&(name.find(".attn_q_b.")!=std::string::npos||name.find(".attn_output_a.")!=std::string::npos||
-        name.find(".attn_output_b.")!=std::string::npos))
-        return v.info->type;
+    // The large Q8_0 draft projections stay packed; BF16 draft dense projections (1214 DSpark)
+    // quantize to Q8_0 at load time to halve bandwidth and free ~0.5 GB VRAM for hot target experts.
+    if(draft&&arithmetic==Arithmetic::production&&draft_q8_dense()&&
+       ((v.info->type==8&&(name.find(".attn_q_b.")!=std::string::npos||name.find(".attn_output_a.")!=std::string::npos||
+         name.find(".attn_output_b.")!=std::string::npos))||
+        (v.info->type==30&&v.info->shape.size()==2&&(v.info->shape[0]%32==0)&&draft_bf16_to_q8_target(name))))
+        return 8;
     if(dense_q8 && arithmetic==Arithmetic::production && (v.info->type==8||v.info->type==13||v.info->type==14) && packed_projection(name))return v.info->type;
     // Read the large vocabulary heads in native Q8_0/Q6_K with FP32 activations. This preserves their weights and
     // avoids a 2.65 GB FP32 copy; the fixed five-row DSpark head and Markov tables use the same contract.
@@ -89,6 +141,36 @@ WeightBank::WeightBank(const Model& model,Arithmetic arithmetic,cudaStream_t str
         const auto& v = model.tensor(name,draft,vision);
         m.data=arena_->alloc(m.type==2?m.elements/32*18:m.type==8?m.elements/32*34:m.type==13?m.elements/256*176:m.type==14?m.elements/256*210:m.elements*(m.type==0?4:2));
         const auto* selected_bf16=(name=="token_embd.weight"||name=="markov_w1.weight")?draft_input_vocab:draft_vocab;
+        if(m.type==8&&v.info->type==30){
+            if(selected_bf16&&vocab_weight(name)){
+                const uint64_t src_row_bytes=uint64_t(m.cols)*2,dst_row_bytes=uint64_t(m.cols)/32*34;
+                const uint64_t rows_per_chunk=std::max<uint64_t>(1,(32ull<<20)/dst_row_bytes);
+                std::vector<uint8_t> qbuf(rows_per_chunk*dst_row_bytes);
+                for(uint64_t begin=0;begin<selected_bf16->size();begin+=rows_per_chunk){
+                    const uint64_t count=std::min<uint64_t>(rows_per_chunk,selected_bf16->size()-begin);
+                    for(uint64_t i=0;i<count;++i){
+                        const int id=selected_bf16->at(begin+i);
+                        if(id<0||id>=129280)throw std::invalid_argument("draft vocabulary row ID");
+                        quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(v.data+uint64_t(id)*src_row_bytes),
+                            qbuf.data()+i*dst_row_bytes,m.cols);
+                    }
+                    gpu_check(cudaMemcpyAsync(static_cast<uint8_t*>(m.data)+begin*dst_row_bytes,
+                        qbuf.data(),count*dst_row_bytes,cudaMemcpyHostToDevice,stream));
+                    gpu_check(cudaStreamSynchronize(stream));
+                }
+            }else{
+                const uint64_t chunk_elems=16ull<<20;
+                std::vector<uint8_t> qbuf(chunk_elems/32*34);
+                for(uint64_t off=0;off<m.elements;off+=chunk_elems){
+                    const uint64_t count=std::min<uint64_t>(chunk_elems,m.elements-off);
+                    quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(v.data)+off,qbuf.data(),count);
+                    gpu_check(cudaMemcpyAsync(static_cast<uint8_t*>(m.data)+off/32*34,
+                        qbuf.data(),count/32*34,cudaMemcpyHostToDevice,stream));
+                    gpu_check(cudaStreamSynchronize(stream));
+                }
+            }
+            continue;
+        }
         if(selected_bf16&&vocab_weight(name)&&v.info->type==30){
             const uint64_t row_bytes=uint64_t(m.cols)*2,rows_per_chunk=(32ull<<20)/row_bytes;
             std::vector<uint8_t> rows(rows_per_chunk*row_bytes);

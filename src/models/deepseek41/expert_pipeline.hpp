@@ -21,6 +21,7 @@ private:
     cudaStream_t stream_;Event consumed_;size_t base_;
     std::vector<uint8_t*> slots_;
     std::vector<int> keys_;std::vector<uint64_t> ages_;
+    std::vector<uint32_t> seen_epoch_;uint32_t touch_clock_=0;bool admit_2hit_=true;
 };
 
 // One sequential issuer, bounded by returned raw slots. Every event is paired

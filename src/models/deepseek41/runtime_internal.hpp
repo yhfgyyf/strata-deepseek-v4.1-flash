@@ -73,18 +73,29 @@ struct Event {
 // Speculative cold-expert uploads (STRATA_DS41_SPEC_PREFETCH=1, decode only; results unchanged): the mHC estimate of a
 // layer's FFN input at its attention input picks likely experts; confident non-resident ones go to a private buffer.
 struct SpecPrefetch {
-    double threshold = 0.5, ema = 0;
-    int rank = 2, per_layer = 3, nslots = 12;
+    double threshold = 0.15, ema = 1.0;
+    int rank = 3, per_layer = 2, nslots = 8;
     bool failed = false;
     uint8_t* base = nullptr; uint64_t stride = 0, clock = 0;
     std::vector<int> key; std::vector<uint64_t> age; std::vector<bool> used_valid;
     std::vector<std::unique_ptr<Event>> copied, used;
-    Stream stream;
+    Stream stream, pred_stream;
+    Event input_ready;
     float *dx = nullptr, *dlogits = nullptr, *dweights = nullptr; int *dids = nullptr, *hids = nullptr;
     Event ready; int pred_layer = -1, pred_tokens = 0;
     std::vector<int> pending;
-    uint64_t predictions = 0, issued = 0, hits = 0, cold = 0, layers = 0, active_layers = 0;
-    bool active() const { return ema > threshold; }
+    uint64_t predictions = 0, issued = 0, hits = 0, ready_hits = 0, inflight_hits = 0, cold = 0, layers = 0, active_layers = 0;
+    bool active() const { return ema >= threshold; }
+    ~SpecPrefetch() {
+        if (stream.value) cudaStreamSynchronize(stream.value);
+        if (pred_stream.value) cudaStreamSynchronize(pred_stream.value);
+        if (base) cudaFree(base);
+        if (dx) cudaFree(dx);
+        if (dlogits) cudaFree(dlogits);
+        if (dweights) cudaFree(dweights);
+        if (dids) cudaFree(dids);
+        if (hids) cudaFreeHost(hids);
+    }
 };
 struct Matrix {
     void* data = nullptr;
@@ -385,7 +396,7 @@ struct Runtime::Impl {
     SpecPrefetch* spec_state();
     void spec_predict(int layer,int tokens,Workspace& w,const float* h,const float* attn_pre,const uint8_t* image);
     void spec_issue(int layer,int tokens);
-    const uint8_t* spec_find(int key);
+    const uint8_t* spec_find(int key,int* inflight_slot=nullptr);
     uint64_t expert_generation = 0;
     // Test-only observation at shared completion / host-plan handoff; normally empty.
     std::function<void()> moe_shared_host_ready;
@@ -423,6 +434,12 @@ struct Runtime::Impl {
         return weights->at("blk." + std::to_string(layer) + "." + name + ".weight");
     }
     void moe(int layer,int tokens,Workspace& work,ExecutionStats& stats,int phase,std::vector<int>* deferred_routes=nullptr,bool routes_ready=false);
+    void shared_moe_prefill(int layer,int tokens,Workspace& work,float* out);
+    void route_group_prefill(int layer,int tokens,Workspace& work,int32_t* dev_rows,int32_t* dev_slots,float* dev_weights,int32_t* dev_route_ids,std::array<int,385>& offsets);
+    void moe_dual_prefill(int layer,int n0,int n1,const void* x0_bf16,const void* x1_bf16,
+                          const int32_t* rows0,const int32_t* slots0,const float* weights0,const int32_t* rids0,const std::array<int,385>& offsets0,float* branch0,
+                          const int32_t* rows1,const int32_t* slots1,const float* weights1,const int32_t* rids1,const std::array<int,385>& offsets1,float* branch1,
+                          Workspace& work,ExecutionStats& stats);
     bool short_gpu_moe(int tokens,int phase) const;
     bool compact_routes(int tokens,int phase) const;
     void route(int layer,int tokens,Workspace& work,int phase);
@@ -449,6 +466,8 @@ struct Session::Impl {
     int index_source = -1;
     bool ced = false, transaction_active = false;
     bool last_encoder_chunk = false;
+    uint16_t* active_h_bf16 = nullptr;
+    bool attn_derope_in_qbf = false;
     std::atomic<bool> cancelled{false};
     EngramHistory history;
     std::vector<int> tokens;
@@ -496,17 +515,19 @@ struct Session::Impl {
     void compression(int layer,int count,int64_t start,bool only);
     void capture_partial(int layer,int count,int64_t start);
     void commit_routes(int keep);
-    void attention_input(int layer,int count,const std::function<void()>& before_q = {});
+    void attention_input(int layer,int count,const std::function<void()>& before_q = {},bool precompute_kv = false);
     void attention_output(int layer,int count,bool with_routes);
-    void attention(int layer,int count,int64_t start);
+    void attention(int layer,int count,int64_t start,bool kv_precomputed = false);
     void layers(int count,int64_t start,int first,int last,bool prefill = false,const BlockBenchmarkHooks* hooks = nullptr);
     void local_layers(int count,int64_t start,int first,int last,bool prefill,const BlockBenchmarkHooks* hooks);
+    bool encoder_layer_major_pair(const std::vector<int>& ids,int64_t s0,int n0,int64_t s1,int n1,bool is_last_pair);
     void handoff(Impl& destination,int count,bool index,bool candidates);
     void copy_global(Impl& source,int layer,bool full = false);
     void collect_peer(bool kv_only = false);
     void restore_peer(bool full = false);
     void sync_peer_metadata();
     void clear_transaction();
+    void begin_prefix_transaction(int max_rows);
     std::vector<float> pipeline_prefill(const std::vector<int>& ids,int tail_begin);
     std::vector<float> logits(int count,bool all = false);
     void dump(const std::string& name,const float* data,const std::vector<int64_t>& shape);

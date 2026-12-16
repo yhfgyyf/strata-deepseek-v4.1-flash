@@ -92,12 +92,17 @@ int main(int argc, char** argv) {
         o.sm89_grouped_moe=reuse_flag("STRATA_DS41_SM89_GROUPED_MOE");
         strata::models::deepseek41::hc_project_reuse_set_enabled(reuse_flag("STRATA_DS41_HC_PROJECT_REUSE"));
         o.dspark_incremental_kv = true; o.dspark_draft_tokens = 5; o.shared_q8_pair = true;
+        if (const char* dt = std::getenv("STRATA_DS41_DRAFT_TOKENS")) {
+            const int v = std::atoi(dt);
+            if (v != 5 && v != 7) throw std::invalid_argument("STRATA_DS41_DRAFT_TOKENS must be 5 or 7");
+            o.dspark_draft_tokens = v;
+        }
         o.dspark_adaptive_verification = true; o.dspark_fused_moe = true;
         o.dspark_batch_projection = true; o.target_verify_batch = true;
-        o.dspark_draft_cost_ms = 7.659439;
         std::ifstream costs(argv[7]);
-        double unused = 0;
-        if (!(costs >> unused)) throw std::runtime_error("cost header");
+        double draft_cost = 0;
+        if (!(costs >> draft_cost) || draft_cost <= 0) throw std::runtime_error("cost header");
+        o.dspark_draft_cost_ms = draft_cost;
         for (double& value : o.dspark_verify_cost_ms)
             if (!(costs >> value) || value <= 0) throw std::runtime_error("verify costs");
         strata::kernels::cpu::deepseek41_down_fusion_set_enabled(true);
@@ -140,6 +145,13 @@ int main(int argc, char** argv) {
             }
             if (m & 0x8000000u) o.shared_q8_reuse = true;
             std::cerr << "DeepSeek decode-opt mask=0x" << std::hex << m << std::dec << '\n';
+        }
+        if (const char* t = std::getenv("STRATA_DS41_FUSED_MIN")) d::fused_moe_set_min_tokens(std::atoi(t));
+        const bool lazy_vis = std::getenv("STRATA_DS41_LAZY_VISION") && std::getenv("STRATA_DS41_LAZY_VISION")[0] == '1';
+        if (lazy_vis) {
+            const uint64_t needed = d::Workspace::bytes_needed(o.chunk, o, false);
+            const uint64_t quantum = 64ull << 20;
+            o.work = (needed + quantum - 1) / quantum * quantum;
         }
         // Match the established experiment's process-owned runtime lifetime.
         auto* runtime = new d::Runtime(model, o,

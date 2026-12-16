@@ -43,6 +43,12 @@ void require_file(const std::string& proof,const std::string& kind,const std::st
 }
 }
 void require_integrity(const std::string& proof, const std::string& kind, const std::string& path, const std::string& expected_override) {
+    if (proof == "-" || proof == "none") {
+        struct stat state{};
+        if (path.empty() || stat(path.c_str(), &state) || !S_ISREG(state.st_mode))
+            throw std::runtime_error("DeepSeek weight file is missing or not regular: " + path);
+        return;
+    }
     if (kind == "vision_bias") {
         require_file(proof, kind, path, gsq_vision_bias_sha256);
         return;

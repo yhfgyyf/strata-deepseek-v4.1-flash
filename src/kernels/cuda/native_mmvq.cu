@@ -1429,7 +1429,7 @@ __global__ void native_mmvq_multi_two_warp_kernel(const typename F::Block* __res
 // reduction, but the activation words of each (column, k) are loaded once for the warp's R rows (the two-warp
 // kernel re-reads them per row from L1: LSU-bound at 66% on output_b).
 template<int N,int R>
-__launch_bounds__(128,4)
+__launch_bounds__(128,3)
 __global__ void q5_rows_kernel(const Q5KBlock* __restrict__ w,const Q81Block* __restrict__ x,float* __restrict__ y,
                                int n_in,int n_out,bool round) {
     using F=Q5KTraits;
@@ -2501,9 +2501,17 @@ __device__ __forceinline__ void mma_s8_16832(int (&c)[4], int a0, int a1, int a2
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ void q5_scale_min(const uint8_t* q, int j, int& sc, int& m) {
-    if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
-    else { sc = (q[j + 4] & 15) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+__device__ __forceinline__ void q5_scale_min_u32(uint32_t w0, uint32_t w1, uint32_t w2, int j, int& sc, int& m) {
+    if (j < 4) {
+        const int sh = 8 * j;
+        sc = int((w0 >> sh) & 63u);
+        m = int((w1 >> sh) & 63u);
+    } else {
+        const int sh = 8 * (j - 4);
+        const uint32_t b8 = (w2 >> sh) & 255u;
+        sc = int(b8 & 15u) | (int((w0 >> (sh + 6)) & 3u) << 4);
+        m = int(b8 >> 4) | (int((w1 >> (sh + 6)) & 3u) << 4);
+    }
 }
 template<int KW>
 __global__ void __launch_bounds__(KW * 32) q5k_mma_kernel(const Q5KBlock* __restrict__ w, const Q81Block* __restrict__ x,
@@ -2526,12 +2534,10 @@ __global__ void __launch_bounds__(KW * 32) q5k_mma_kernel(const Q5KBlock* __rest
         const int* qha = reinterpret_cast<const int*>(A->qh);
         const int* qhb = reinterpret_cast<const int*>(B->qh);
         const int ha0 = qha[c], ha1 = qha[4 + c], hb0 = qhb[c], hb1 = qhb[4 + c];
-        uint8_t sca[12], scb[12];
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            const int u = reinterpret_cast<const int*>(A->scales)[k], v = reinterpret_cast<const int*>(B->scales)[k];
-            memcpy(sca + 4 * k, &u, 4); memcpy(scb + 4 * k, &v, 4);
-        }
+        const uint32_t* sa_p = reinterpret_cast<const uint32_t*>(A->scales);
+        const uint32_t* sb_p = reinterpret_cast<const uint32_t*>(B->scales);
+        const uint32_t ua0 = sa_p[0], ua1 = sa_p[1], ua2 = sa_p[2];
+        const uint32_t ub0 = sb_p[0], ub1 = sb_p[1], ub2 = sb_p[2];
         const float2 dma = __half22float2(A->dm), dmb = __half22float2(B->dm);
         float sd[4] = {}, sm[4] = {};
 #pragma unroll
@@ -2553,8 +2559,8 @@ __global__ void __launch_bounds__(KW * 32) q5k_mma_kernel(const Q5KBlock* __rest
             const int s0 = __shfl_sync(0xffffffff, q8, 4 * n0), s1 = __shfl_sync(0xffffffff, q8, 4 * n1);
             const float d80 = __low2float(x0[sb * 8 + j].ds), d81 = __low2float(x1[sb * 8 + j].ds);
             int sa, ma, sbb, mb;
-            q5_scale_min(sca, j, sa, ma);
-            q5_scale_min(scb, j, sbb, mb);
+            q5_scale_min_u32(ua0, ua1, ua2, j, sa, ma);
+            q5_scale_min_u32(ub0, ub1, ub2, j, sbb, mb);
             sd[0] += d80 * (ci[0] * sa);  sm[0] += d80 * (s0 * ma);
             sd[1] += d81 * (ci[1] * sa);  sm[1] += d81 * (s1 * ma);
             sd[2] += d80 * (ci[2] * sbb); sm[2] += d80 * (s0 * mb);
@@ -2582,14 +2588,17 @@ __global__ void __launch_bounds__(KW * 32) q5k_mma_kernel(const Q5KBlock* __rest
     }
 }
 }  // namespace
-// K split: short K (q_b, <= 8 superblocks) keeps KW=4; long K uses more warps per 16-row tile
-// (opt-in). STRATA_Q5_KW overrides the split.
+// K split: match exact superblock count for q_b (nb=5 -> KW=5) and shexp_down (nb=9 -> KW=9)
+// to eliminate 37.5-43.8% idle warps, barrier stalls, and stack spills. STRATA_Q5_KW overrides.
 std::atomic<bool> g_q5_mma_long{false};
 int q5_mma_kw(int n_in) {
     static const int forced = [] { const char* v = std::getenv("STRATA_Q5_KW"); return v ? std::atoi(v) : 0; }();
-    if (forced == 4 || forced == 8 || forced == 16) return forced;
+    if (forced == 4 || forced == 5 || forced == 8 || forced == 9 || forced == 16) return forced;
     if (!g_q5_mma_long.load()) return 4;
-    return n_in / QK <= 8 ? 8 : 16;
+    const int nb = n_in / QK;
+    if (nb == 5) return 5;
+    if (nb == 9) return 9;
+    return nb <= 8 ? 8 : 16;
 }
 void q5_mma_launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int xs, int ldy, int groups, cudaStream_t s,
                    bool round = false) {
@@ -2598,7 +2607,9 @@ void q5_mma_launch(const void* w, const void* x, float* y, int n_in, int n_out, 
     const auto* xb = static_cast<const Q81Block*>(x);
     const int kw = q5_mma_kw(n_in);
     if (kw == 16) q5k_mma_kernel<16><<<grid, 512, 0, s>>>(wb, xb, y, n_in, n_out, ncols, xs, ldy, round);
+    else if (kw == 9) q5k_mma_kernel<9><<<grid, 288, 0, s>>>(wb, xb, y, n_in, n_out, ncols, xs, ldy, round);
     else if (kw == 8) q5k_mma_kernel<8><<<grid, 256, 0, s>>>(wb, xb, y, n_in, n_out, ncols, xs, ldy, round);
+    else if (kw == 5) q5k_mma_kernel<5><<<grid, 160, 0, s>>>(wb, xb, y, n_in, n_out, ncols, xs, ldy, round);
     else q5k_mma_kernel<4><<<grid, 128, 0, s>>>(wb, xb, y, n_in, n_out, ncols, xs, ldy, round);
 }
 // Chosen by matrix shape only (never by column count): short-K matrices (<= 8 superblocks, i.e. the

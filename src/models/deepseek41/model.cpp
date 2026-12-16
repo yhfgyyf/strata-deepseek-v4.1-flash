@@ -189,8 +189,10 @@ void Model::open_main(const std::string& path, bool operator_only) {
     main_ = std::make_unique<GgufFile>(paths.front());
     ple_engram_ = main_->get("deepseek41.ple.layers") != nullptr;
     gsq_rco_1017_ = main_->get("deepseek41.engram.file") != nullptr;
-    gsq_ple_ = ple_engram_ && paths.size()==6 && main_->get("general.quantized_by") &&
-               meta(*main_,"general.quantized_by").s=="ISTA DASLab";
+    gsq_ple_ = ple_engram_ && (
+        (paths.size()==6 && main_->get("general.quantized_by") &&
+         meta(*main_,"general.quantized_by").s=="ISTA DASLab") ||
+        (paths.size()==7 && !main_->get("deepseek41.engram.compressed_vocab_size")));
     if(gsq_rco_1017_) {
         if(ple_engram_ || paths.size()!=4 || meta(*main_,"deepseek41.engram.file").s!=gsq_rco_1017_engram_file)
             throw std::runtime_error("DeepSeek: unsupported GSQ-RCO shard/Engram layout");
@@ -449,7 +451,16 @@ void Model::validate_file(const GgufFile& f, Views& views, bool draft, bool visi
         const bool bf16_dense = !draft && !vision && (ple_engram_ || gsq_rco_1017_) && type==8 && it->second.info->type==30 &&
             (name.find("indexer.")!=std::string::npos || name.find("attn_compressor_")!=std::string::npos);
         const bool bf16_markov = draft && draft_shared_embeddings_ && type==8 && it->second.info->type==30 &&
-            (name=="markov_w1.weight" || name=="markov_w2.weight");
+            (name=="markov_w1.weight" || name=="markov_w2.weight" || name=="fc.weight" ||
+             (name.rfind("blk.",0)==0 && (
+              name.substr(name.find('.',4)+1)=="attn_kv.weight" ||
+              name.substr(name.find('.',4)+1)=="attn_q_a.weight" ||
+              name.substr(name.find('.',4)+1)=="attn_q_b.weight" ||
+              name.substr(name.find('.',4)+1)=="attn_output_a.weight" ||
+              name.substr(name.find('.',4)+1)=="attn_output_b.weight" ||
+              name.substr(name.find('.',4)+1)=="ffn_gate_shexp.weight" ||
+              name.substr(name.find('.',4)+1)=="ffn_up_shexp.weight" ||
+              name.substr(name.find('.',4)+1)=="ffn_down_shexp.weight")));
         const auto suffix=name.substr(name.find('.',4)+1);
         const bool q6_dense=ple_engram_ && !vision && type==8 && it->second.info->type==14 &&
             (name=="output.weight" || (!draft && (suffix=="attn_q_a.weight" || suffix=="attn_q_b.weight" ||

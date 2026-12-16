@@ -78,6 +78,9 @@ def load_config(path):
         value = cfg.get(name)
         if name in ("mmproj", "log") and not value:
             continue
+        if name == "integrity" and value in ("-", "none"):
+            cfg[name] = value
+            continue
         if not isinstance(value, str) or not value:
             raise ValueError(name + " must be a file path")
         resolved = Path(value).expanduser()
@@ -142,8 +145,42 @@ def main():
     os.environ.setdefault("STRATA_DS41_OPT_MASK", "0xFF7FFFFF")
     os.environ.setdefault("STRATA_DS41_OPT_MASK2", "0x3FEF")
     os.environ["STRATA_DS41_BLOCK_SEGMENTS"] = "40"
-    os.environ["STRATA_DS41_BLOCK_HUGE_MIN_PERCENT"] = "100"
-    os.environ["STRATA_DS41_DECODE_SEGMENTS"] = "2"
+    os.environ.setdefault("STRATA_DS41_BLOCK_HUGE_MIN_PERCENT", "100")
+    if cfg.get("pipeline_peer", -1) < 0:
+        os.environ.setdefault("STRATA_DS41_DECODE_SEGMENTS", "3")
+        os.environ.setdefault("STRATA_DS41_FUSED_MIN", "128")
+        os.environ.setdefault("STRATA_DS41_LAZY_VISION", "1")
+        os.environ.setdefault("STRATA_DS41_DRAFT_Q8_DENSE", "1")
+        os.environ.setdefault("STRATA_DS41_RAW_CACHE_2HIT", "1")
+        os.environ.setdefault("STRATA_DS41_TF32_F32", "1")
+        os.environ.setdefault("STRATA_DS41_DRAFT_NO_PAD", "1")
+        os.environ.setdefault("STRATA_DS41_TAIL_WS", "1")
+        os.environ.setdefault("STRATA_DS41_TAIL_CPU_MISSES", "0")
+        os.environ.setdefault("STRATA_DS41_DUAL_H_BF16", "1")
+        os.environ.setdefault("STRATA_DS41_ATTN_OUT_BF16", "2")
+        os.environ.setdefault("STRATA_DS41_Q5_BF16_MMA", "20")
+        os.environ.setdefault("STRATA_DS41_DRAFT_DP4A", "1")
+        os.environ.setdefault("STRATA_DS41_FAST_TX", "1")
+        os.environ.setdefault("STRATA_DS41_FUSED_HC_RMS", "1")
+        os.environ.setdefault("STRATA_DS41_SEG0_KV", "1")
+        os.environ.setdefault("STRATA_DS41_SPEC_PREFETCH", "0")
+    else:
+        os.environ.setdefault("STRATA_DS41_DECODE_SEGMENTS", "2")
+        os.environ.setdefault("STRATA_DS41_LAZY_VISION", "0")
+        os.environ.setdefault("STRATA_DS41_RAW_CACHE_2HIT", "0")
+        os.environ.setdefault("STRATA_DS41_TF32_F32", "0")
+        os.environ.setdefault("STRATA_DS41_DRAFT_NO_PAD", "0")
+        os.environ.setdefault("STRATA_DS41_TAIL_WS", "0")
+        os.environ.setdefault("STRATA_DS41_TAIL_CPU_MISSES", "0")
+        os.environ.setdefault("STRATA_DS41_LAYER_MAJOR_PREFILL", "0")
+        os.environ.setdefault("STRATA_DS41_DUAL_H_BF16", "0")
+        os.environ.setdefault("STRATA_DS41_ATTN_OUT_BF16", "0")
+        os.environ.setdefault("STRATA_DS41_Q5_BF16_MMA", "0")
+        os.environ.setdefault("STRATA_DS41_DRAFT_DP4A", "0")
+        os.environ.setdefault("STRATA_DS41_FAST_TX", "0")
+        os.environ.setdefault("STRATA_DS41_FUSED_HC_RMS", "0")
+        os.environ.setdefault("STRATA_DS41_SEG0_KV", "0")
+        os.environ.setdefault("STRATA_DS41_SPEC_PREFETCH", "0")
     os.environ["STRATA_DS41_PIPELINE_PEER"] = str(cfg.get("pipeline_peer", -1))
     os.environ["STRATA_DS41_NO_HUGE"] = "0" if cfg.get("huge_pinned_memory", True) else "1"
     os.environ["STRATA_DS41_DECODE_CPU_MISSES"] = "1" if cfg.get("decode_cpu_misses", False) else "0"

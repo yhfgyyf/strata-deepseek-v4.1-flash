@@ -11,6 +11,7 @@
 
 ## 更新日志
 
+- **2026-12-16**：新增 **DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF**（7 分片 GSQ-PLE 布局与 BF16 DSpark）支持，并进一步加速单卡 RTX PRO 6000 prefill／decode。路由 MoE 新增 `Q3_K` 融合 BF16 张量核 prefill kernel（4-stage 宽加载、零 bank-conflict 写回，融合阈值降至 128）及 decode `Q3_K` warp-specialized TMA＋BF16 HMMA 分组核（含 128-token `tail_replay` 分组路径）；prefill 启用零额外显存分配的双 chunk 层优先编码（encoder 层跨 chunk 共享冷专家上传，prefill H2D 降低约 45%）、双路 BF16 残差、3-stage `cp.async` SMEM 协作 `hc_project`、逆向 RoPE 直出 BF16 对接 `attn_output_a`、F32 GEMM 启用 TF32 张量核并消除 indexer SMEM bank conflict；decode 启用文本模式视觉延迟加载、1214 BF16 草稿稠密投影启动转 Q8_0＋INT8 DP4A 路径（消除 ≤8 行 64 行补零反量化）、2-hit 原始专家缓存准入（常驻专家增至 6,571–6,581）、代数 `PRMT` BF16 `Q5_K` LM/Draft Head 张量核、`hc_pre+rms_q8` 融合、精简前缀事务快照与 CUDA Graph 分段扩展（`mask=3`，含 `attn_kv`），并新增 1214 校准成本表 `data/dspark-costs-rtxpro6000-1214.txt`。同机单卡 RTX PRO 6000 实测 DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF（LongSWE 16,180 输入／512 输出，chunk 8192，100% 2 MiB 大页，无 profiler）：**prefill 从 4,763 提升至 8,198–8,234 tokens/s（1,965–1,974 ms，1.72×）**，**decode 稳态从 96.4 提升至 156.7–165.0 tokens/s（首轮冷启动 59.4 → 129.5–131.3 tokens/s，草稿每步 2.36 → 1.86 ms）**。双 L20 配置不变。
 - **2026-11-26**：单卡 RTX PRO 6000 草稿模型提速，输出逐位不变。草稿 q_b／output A／output B 投影保持 Q8_0 存储，在寄存器内舍入为 BF16（与原 BF16 展开取值相同，草稿显存减少约 330 MB），每个 warp 计算两行、共享激活读取；草稿 MoE gate/up 按两半列暂存，共享内存减半；草稿 chain 步改为每行一个线程，规约顺序不变。草稿每步 2.34 → 2.00 ms；LongSWE 同进程对比，生成 token 与接受率完全一致。双 L20 配置不变。
 - **2026-11-25**：单卡 RTX PRO 6000 prefill／decode 提速。prefill routed MoE 改为 BF16 张量核融合 kernel：权重在共享内存中按 BF16 cuBLAS 路径完全相同的方式反量化，与该路径只差累加顺序（LongSWE prefill logits 与 cuBLAS 路径的 KL 从 int8 融合 kernel 的 5.6e-2 降到 2.6e-3）；Q5_K 共享专家 down 投影与 q_b 默认使用张量核；RMSNorm＋Q8_1 量化、RoPE＋BF16 舍入融合；route id 回传改到旁路 stream；Engram 支持多盘镜像并行读取，cuBLAS 在启动时预热。LongSWE 16,180 输入：prefill 7,430–7,999 tokens/s，decode 后续请求均值约 197 tokens/s（峰值 244）。双 L20 配置不变。
 - **2026-11-19**：单卡 RTX PRO 6000 decode 提速。routed MoE 与注意力 q_b 投影默认使用张量核（MATH500 准确率与逐位一致路径相同，均为 91.2%）；新增分组 routed MoE、草稿 MoE 去重与融合、RoPE／超连接边界融合；专家迁移改为零拷贝轮换并优先从显存缓存复制，decode 期间利用空闲 prefill 工作区扩大专家缓存，后台拷贝线程不再与请求线程共用 CPU。decode 峰值约 207 tokens/s。双 L20 配置不变。
@@ -48,11 +49,12 @@
 | 模型 | 总权重（GB） | 主模型，不含 Engram（GB） | Engram（GB） |
 |---|---:|---:|---:|
 | **GSQ-RCO-IQ2_XS** | **265.821** | 155.226 | 110.595 |
-| **GSQ-RCO-IQ2_XS-Uncensored** | **265.821** | 155.226 | 110.595 |
+| **GSQ-RCO-IQ2_XS-Uncensored (1017)** | **265.821** | 155.226 | 110.595 |
+| **GSQ-RCO-IQ2_XS-Uncensored (1214, 7 分片 PLE)** | **292.170** | 181.575 | 110.595 |
 | **UD-IQ3_XXS** | **394.737** | 233.452 | 161.285 |
 | **UD-Q2_K_XL** | **334.794** | 199.622 | 135.172 |
 
-容量按主模型 GGUF 和 Engram 文件的十进制 GB 统计，不含 DSpark 与 mmproj。上表单卡 GSQ-RCO 配置使用四个主分片和一个外置 Engram 文件，五个文件需放在同一目录。
+容量按主模型 GGUF 和 Engram 文件的十进制 GB 统计，不含 DSpark 与 mmproj。上表单卡 1017 GSQ-RCO 配置使用四个主分片和一个外置 Engram 文件，五个文件需放在同一目录；1214 GSQ-RCO-Uncensored 使用七分片 PLE 布局（内含 `per_layer_token_embd`）并兼容其原版 BF16 DSpark（启动自动转为 Q8_0）与 BF16 mmproj。
 
 - **DSpark**：[Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
 - **mmproj**：[Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/mmproj-BF16.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
@@ -70,7 +72,7 @@
 
 ## 吞吐
 
-**已测最大 prefill：7,999 tokens/s**，使用 GSQ-RCO-IQ2_XS、原格式 DSpark、LongSWE 16,180 输入、默认 chunk 8192（2026-11-25 代码，无 profiler）。上一版本在 32,768 输入、chunk 32768 下为 6,261.998 tokens/s（三次均值 6,245.142）。
+**已测最大 prefill：8,234 tokens/s**，使用 DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF（7 分片 PLE，Q3_K down 路由专家）、1214 DSpark、LongSWE 16,180 输入、默认 chunk 8192（2026-12-16 代码，100% 2 MiB 大页，无 profiler，稳态 `8,198–8,234 tokens/s`，较该模型同条件基线 `4,763 tokens/s` 提升 `1.72×`；同测 decode 稳态 `156.7–165.0 tokens/s`，首轮冷启动 `59.4 → 129.5–131.3 tokens/s`）。此前 2026-11-25 代码在 1017 GSQ-RCO-IQ2_XS 上测得 prefill 峰值 **7,999 tokens/s**；更早版本在 32,768 输入、chunk 32768 下为 6,261.998 tokens/s（三次均值 6,245.142）。
 
 **已测最大 decode：244 tokens/s**，GSQ-RCO-IQ2_XS、原格式 DSpark、默认启动配置（chunk 8192）。LongSWE 16,180 输入、固定 512 输出，同一进程内从 token 流的 4 个起始位置（0／3000／6000／9000）各取一段输入：prefill 7,430–7,999 tokens/s（进程首个请求 6,420 tokens/s，该次测量通过 `STRATA_DS41_ENGRAM_MIRRORS` 在第二块 NVMe 上放置了 Engram 文件镜像）；同一 prompt 的后续请求 decode 160–244 tokens/s（均值 196.8），新 prompt 首次 decode 119–165 tokens/s（均值 136.5）。decode 速度随生成内容变化：内容决定需要从内存上传的冷专家数量，同一配置在不同进程中某一窗口的后续请求测得过 114–160 tokens/s。
 
@@ -141,8 +143,8 @@ STRATA_PYTHON=.venv/bin/python ./start-l20-mask479.sh --config examples/local-l2
 | 原始 GSQ-RCO GGUF | 四个主分片、外置 IQ4_NL Engram、IQ2/IQ3 混合专家、Q5_K 投影及自动 GPU 专家预算。 |
 | 原始 Unsloth GGUF | 七分片读取、IQ3/Q2_K/Q6_K 混合专家格式、主模型与草稿共享词表张量、原 BF16 视觉文件。 |
 | DSpark | 最多 5-token 草稿、置信度自适应贪心验证、增量 KV、接受前缀提交、词表行选择。 |
-| SM120 算子 | 张量核 routed MoE 与 q_b 投影、混合格式解量化、有界 grouped GEMM、IQ/MMVQ 短窗口验证、分组投影、边界融合、indexer 和 CAKE 注意力。 |
-| CUDA Graph | 已采用的 decode 输出/router 分段、共享专家提前提交与精简路由交接，保留动态路由与迁移边界。 |
+| SM120 算子 | 张量核 routed MoE（含 `Q3_K` 融合 BF16 prefill 与 TMA＋BF16 HMMA decode）、代数 `PRMT` BF16 `Q5_K` LM/Draft Head、3-stage SMEM `hc_project`、双路 BF16 残差与 `q_b` 投影、TF32 F32 GEMM、混合格式解量化、有界 grouped GEMM、IQ/MMVQ 短窗口验证、分组投影、边界融合、indexer 和 CAKE 注意力。 |
+| CUDA Graph | 已采用的 decode 输出/router/KV 分段（`mask=3`）、共享专家提前提交、融合 `hc_pre+rms_q8` 与精简路由交接，保留动态路由与迁移边界。 |
 | 专家与 Engram | 格式分组内的 Maya 在线自适应、零拷贝迁移轮换、decode 期专家缓存扩展、专家预取、SSD 行缓存、异步 I/O，以及 40 段 block-pinned / 100% 大页准入。 |
 | API 与图片 | DeepSeek 消息/tokenizer、thinking/工具编码、文本前缀自动检查点、取消后恢复、图片预处理及原生视觉编码器。 |
 | 安装与管理 | CLI 与浏览器共用配置、断点下载与摘要校验、本机构建、服务进程身份记录、健康检查、启停和日志。 |

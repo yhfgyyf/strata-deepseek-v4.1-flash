@@ -58,7 +58,7 @@ bool expert_grouped_enabled();
 bool expert_grouped_supported(uint32_t gu_type,uint32_t down_type);
 cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups,int count,uint32_t gu_type,uint32_t down_type,
     size_t up_offset,size_t down_offset,const float* x,const int* token_rows,const float* routing,const int* slots,
-    float* activation,float* parts,int tokens,void* scratch,size_t scratch_bytes,cudaStream_t stream);
+    float* activation,float* parts,int tokens,void* scratch,size_t scratch_bytes,cudaStream_t stream,bool x_is_bf16=false);
 // Adopted format/row pairs from the full-weight GU+activation comparison.
 inline bool expert_mixed_gu_activation_selected(uint32_t type,int tokens) {
     return (type==22&&tokens==1) || (type==17&&(tokens==1||tokens==3||tokens==8)) ||

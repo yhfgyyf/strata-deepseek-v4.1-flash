@@ -22,6 +22,10 @@ bool pipeline_p2p_enabled() {
     return enabled;
 }
 namespace {
+bool lazy_vision_enabled() {
+    const char* v = std::getenv("STRATA_DS41_LAZY_VISION");
+    return v && v[0] == '1';
+}
 const std::string& verified_path(const std::string& path,const RuntimeOptions& o,
                                  const std::string& draft,const std::string& vision) {
     require_integrity(o.integrity_file,"main",path);
@@ -158,16 +162,17 @@ Runtime::Impl::Impl(const std::string& path,const RuntimeOptions& o,const std::s
     if(o.prefill_expert_lookahead && !o.pinned_experts)throw std::invalid_argument("expert lookahead requires pinned sources");
     if((o.dense_q8 || o.expert_gu_mode || o.cpu_gu_q8_0 || o.decode_graph) && (o.arithmetic!=Arithmetic::production))
         throw std::invalid_argument("quantized/graph experiments require production arithmetic");
+    const bool eager_vision=model.has_vision() && !lazy_vision_enabled();
     if(o.chunk_auto){
         uint64_t needed=0;
         options.chunk=select_prefill_chunk(o.chunk,o.context,o.work,[&](int tokens){
-            needed=Workspace::bytes_needed(tokens,o,model.has_vision());return needed;
+            needed=Workspace::bytes_needed(tokens,o,eager_vision);return needed;
         });
         std::cerr<<"DeepSeek prefill auto: chunk="<<options.chunk<<" ceiling="<<o.chunk
                  <<" context="<<o.context<<" workspace="<<needed<<" budget="<<o.work<<'\n';
     }
     weights=std::make_unique<WeightBank>(model,o.arithmetic,stream.value,false,false,o.dense_q8,nullptr,nullptr,&o);
-    if(model.has_vision())vision_weights=std::make_unique<WeightBank>(model,Arithmetic::f32,stream.value,false,true);
+    if(eager_vision)vision_weights=std::make_unique<WeightBank>(model,Arithmetic::f32,stream.value,false,true);
     if (!o.gsq_vision_bias.empty()) {
         if (!model.gsq_rco_1017() || !model.has_vision())
             throw std::invalid_argument("DeepSeek external vision router requires GSQ-RCO and mmproj");
@@ -225,7 +230,7 @@ Runtime::Impl::Impl(const std::string& path,const RuntimeOptions& o,const std::s
     }
     work=std::make_unique<Workspace>(o.work,std::max(128,options.chunk),o.context,o.compact_logits,o.compact_workspace,o.dspark);
     WorkspaceLayout memory(work->arena.get());work->extras(memory,o);
-    if(model.has_vision())vision_work=std::make_unique<VisionWork>(*work->arena);
+    if(eager_vision)vision_work=std::make_unique<VisionWork>(*work->arena);
     if(draft_weights)draft_work=std::make_unique<DraftWork>(*work->arena,draft_weights->vocab.size());
     if(o.pipeline_rank>=0)peer_staging=std::make_unique<Pinned>(16ull<<20,false,false);
     if(decode_raw_cache && work->max_tokens>=1024){
@@ -270,6 +275,17 @@ Runtime::Impl::Impl(const std::string& path,const RuntimeOptions& o,const std::s
             const auto status=cublasSgemm(blas,CUBLAS_OP_T,CUBLAS_OP_N,n,t,5120,&alpha,work->q,5120,work->o_low,5120,&beta,work->index_q,n);
             if(status!=CUBLAS_STATUS_SUCCESS)throw std::runtime_error("DeepSeek SGEMM warm-up status="+std::to_string(status));
         }
+        if(work->max_bf_input_cols>=8192){
+            for(int t:counts){
+                if(t>work->max_tokens)continue;
+                const auto st=cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,1024,t,4096,&alpha,
+                    scratch,CUDA_R_16BF,4096,
+                    work->q_bf,CUDA_R_16BF,32768,
+                    &beta,work->bf_input,CUDA_R_16BF,8192,
+                    CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
+                if(st!=CUBLAS_STATUS_SUCCESS)throw std::runtime_error("DeepSeek direct BF16 GEMM warm-up status="+std::to_string(st));
+            }
+        }
         gpu_check(cudaStreamSynchronize(stream.value));
         std::cerr<<"DeepSeek GEMM warm-up "<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<" ms\n";
     }
@@ -309,8 +325,16 @@ void matrix_product(const Matrix& m,const float* x,float* out,int tokens,cublasH
     else {
         const float alpha=1,beta=0;
         cublasStatus_t status;
-        if (m.type==0) status=cublasSgemm(blas,CUBLAS_OP_T,CUBLAS_OP_N,n,tokens,k,&alpha,
-            static_cast<const float*>(weights),k,x,ldx,&beta,out,ldy);
+        if (m.type==0) {
+            static const bool tf32_f32=[]{const char* v=std::getenv("STRATA_DS41_TF32_F32");return !v||v[0]!='0';}();
+            if (tf32_f32 && arithmetic==Arithmetic::production)
+                status=cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,n,tokens,k,&alpha,
+                    weights,CUDA_R_32F,k,x,CUDA_R_32F,ldx,&beta,out,CUDA_R_32F,ldy,
+                    CUBLAS_COMPUTE_32F_FAST_TF32,CUBLAS_GEMM_DEFAULT);
+            else
+                status=cublasSgemm(blas,CUBLAS_OP_T,CUBLAS_OP_N,n,tokens,k,&alpha,
+                    static_cast<const float*>(weights),k,x,ldx,&beta,out,ldy);
+        }
         else {
             gpu_check(to_bf16_strided_gpu(x,bf_input,tokens,k,ldx,stream));
             // MoE projection output has an immediate BF16 boundary. Reuse the
@@ -520,7 +544,18 @@ void Runtime::save_learned_profile(){
 }
 ImageEmbedding Runtime::encode_image(const std::vector<float>& patches,int h,int w,int64_t begin) {
     std::lock_guard<std::mutex> lock(impl_->execution_mutex);
-    if(!impl_->vision_weights||!impl_->vision_work)throw std::runtime_error("DeepSeek mmproj was not configured");
+    if(!impl_->vision_weights||!impl_->vision_work){
+        if(!impl_->model.has_vision())throw std::runtime_error("DeepSeek mmproj was not configured");
+        DeviceScope selected(impl_->device);
+        WeightBank tmp_weights(impl_->model,Arithmetic::f32,impl_->stream.value,false,true);
+        WorkspaceLayout probe; VisionWork probe_work(probe);
+        core::DeviceArena tmp_arena(probe.bytes,impl_->device);
+        VisionWork tmp_work(tmp_arena);
+        ImageEmbedding image;image.begin=begin;
+        image.values=vision_forward(tmp_weights,tmp_work,patches,h,w,Arithmetic::f32,
+            impl_->blas,impl_->stream.value,impl_->work->bf_input,impl_->work->max_tokens,nullptr);
+        return image;
+    }
     ImageEmbedding image;image.begin=begin;
     image.values=vision_forward(*impl_->vision_weights,*impl_->vision_work,patches,h,w,Arithmetic::f32,
         impl_->blas,impl_->stream.value,impl_->work->bf_input,impl_->work->max_tokens,nullptr);

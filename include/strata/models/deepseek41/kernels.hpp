@@ -57,6 +57,7 @@ cudaError_t rms_gpu(const float* x, const float* weight, float* out, int width, 
 cudaError_t round_bf16_gpu(float* x, int64_t elements, cudaStream_t stream);
 cudaError_t float_to_bf16_gpu(const float* x, uint16_t* out, int64_t elements, cudaStream_t stream);
 cudaError_t bf16_to_float_gpu(const uint16_t* x, float* out, int64_t elements, cudaStream_t stream);
+cudaError_t swap_float_bf16_gpu(float* f, uint16_t* b, int64_t elements, cudaStream_t stream);
 cudaError_t swiglu_gpu(const float* gate, const float* up, const float* routing_weights,
                        float* out, int width, int tokens, float limit, cudaStream_t stream);
 cudaError_t route_gpu(const float* logits, const float* bias, const float* vl_bias, const uint8_t* image_mask,
@@ -111,6 +112,9 @@ bool draft_group_enabled_value();
 cudaError_t draft_projection5_grouped_gpu(const void* weights,uint32_t type,const float* x,float* out,
                                          int rows,int cols,int64_t ldx,int64_t ldy,int groups,int64_t group_weight_bytes,
                                          int64_t group_x,int64_t group_out,bool round_weights,bool round_output,cudaStream_t stream);
+cudaError_t draft_projection7_grouped_gpu(const void* weights,uint32_t type,const float* x,float* out,
+                                         int rows,int cols,int64_t ldx,int64_t ldy,int groups,int64_t group_weight_bytes,
+                                         int64_t group_x,int64_t group_out,bool round_weights,bool round_output,cudaStream_t stream);
 cudaError_t hc_project_gpu(const float* residual, const float* fn, float* mixes, int hidden, int tokens,
                            float eps, cudaStream_t stream);
 // hc_project + hc_split; for <=8 tokens the split runs in the last projection block (same values).
@@ -136,6 +140,8 @@ cudaError_t engram_gate_gpu(float* residual, const float* kv, const float* q_wei
 // cudaErrorNotSupported (nothing launched) otherwise.
 cudaError_t rms_bf16_q8_gpu(const float* x, const float* weight, float* out, void* q8, int width, int tokens, float eps,
                             cudaStream_t stream);
+cudaError_t hc_pre_rms_bf16_q8_gpu(const float* residual, const float* pre, const float* weight, float* out, void* q8,
+                                   int width, int tokens, float eps, cudaStream_t stream);
 cudaError_t rms_bf16_gpu(const float* x, const float* weight, float* out, int width, int tokens,
                     float eps, cudaStream_t stream);
 cudaError_t hc_pre_bf16_gpu(const float* residual, const float* pre, float* out, int hidden, int tokens, cudaStream_t stream);
@@ -148,4 +154,15 @@ cudaError_t engram_gate_bf16_gpu(float* residual, const float* kv, const float* 
                            cudaStream_t stream);
 cudaError_t hc_split_warp_gpu(const float* mixes, const float* scale, const float* base, float* pre,
                          float* post, float* comb, int tokens, float eps, int iterations, cudaStream_t stream);
+// BF16-stored residual variants (bit-exact with BF16-rounded FP32 residual; halves DRAM traffic in Prefill).
+cudaError_t hc_project_split_hbf16_gpu(const uint16_t* x_bf16, const float* fn, float* mixes, const float* scale,
+                                       const float* base, float* pre, float* post, float* comb, int hidden, int tokens,
+                                       float norm_eps, float hc_eps, int iterations, cudaStream_t stream);
+cudaError_t hc_pre_hbf16_gpu(const uint16_t* residual_bf16, const float* pre, float* out, int hidden, int tokens,
+                             cudaStream_t stream);
+cudaError_t hc_post_hbf16_gpu(const uint16_t* residual_bf16, const float* branch, const float* post, const float* comb,
+                              uint16_t* out_bf16, int hidden, int tokens, cudaStream_t stream);
+cudaError_t engram_gate_hbf16_gpu(uint16_t* residual_bf16, const float* kv, const float* q_weight,
+                                  const float* k_weight, const uint8_t* image, int tokens, int hidden,
+                                  cudaStream_t stream);
 } // namespace strata::models::deepseek41

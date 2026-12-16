@@ -47,7 +47,7 @@ __global__ void scores_mxfp4(const float* raw_q,const uint8_t* q,const uint32_t*
  const int64_t visible=(start+token+1)/ratio;
  __shared__ __align__(512) char sm_q[32*64],sm_k[TK*64];
  __shared__ uint32_t qs[32],ks[TK];
- __shared__ float dots[32*TK];
+ __shared__ float dots[32*(TK+4)];
  __shared__ int key_ids[TK];
  if(tid<TK){
   const int c=first+tid;
@@ -118,8 +118,8 @@ __global__ void scores_mxfp4(const float* raw_q,const uint8_t* q,const uint32_t*
    mma::sm120::fp4_mma_block_scaled(d,a[z],b,mma::sm120::extract_sf_pair(sf_a,2*z),mma::sm120::extract_sf_pair(sf_b,2*z));
   }
   const int key=warp*16+g,h=nt*8+t*2;
-  dots[h*TK+key]=d[0];dots[(h+1)*TK+key]=d[1];
-  dots[h*TK+key+8]=d[2];dots[(h+1)*TK+key+8]=d[3];
+  dots[h*(TK+4)+key]=d[0];dots[(h+1)*(TK+4)+key]=d[1];
+  dots[h*(TK+4)+key+8]=d[2];dots[(h+1)*(TK+4)+key+8]=d[3];
  }
  __syncthreads();
  if(tid<TK&&first+tid<width){
@@ -128,7 +128,7 @@ __global__ void scores_mxfp4(const float* raw_q,const uint8_t* q,const uint32_t*
   for(int w=0;w<8;++w){
    float sum=0;
    #pragma unroll
-   for(int h=w;h<32;h+=8)sum+=fmaxf(dots[h*TK+tid],0.f)*weights[token*32+h]*(1.f/64.f);
+   for(int h=w;h<32;h+=8)sum+=fmaxf(dots[h*(TK+4)+tid],0.f)*weights[token*32+h]*(1.f/64.f);
    total+=sum;
   }
   scores[int64_t(token)*width+first+tid]=key_ids[tid]>=0?total:-INFINITY;

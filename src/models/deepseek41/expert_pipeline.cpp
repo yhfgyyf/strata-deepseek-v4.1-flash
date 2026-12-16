@@ -18,6 +18,9 @@ DecodeRawCache::DecodeRawCache(void* data,uint64_t stride,int slots,cudaStream_t
     if(!data || !stride || slots<1)throw std::invalid_argument("decode raw cache capacity");
     for(int i=0;i<slots;++i)slots_.push_back(static_cast<uint8_t*>(data)+uint64_t(i)*stride);
     keys_.assign(slots_.size(),-1);ages_.assign(slots_.size(),0);
+    seen_epoch_.assign(40*384,0);
+    const char* v=std::getenv("STRATA_DS41_RAW_CACHE_2HIT");
+    admit_2hit_=!(v&&v[0]=='0');
 }
 void DecodeRawCache::add_slots(const std::vector<uint8_t*>& extra){
     for(auto* p:extra){if(!p)throw std::invalid_argument("decode raw cache extra slot");slots_.push_back(p);}
@@ -36,6 +39,14 @@ const uint8_t* DecodeRawCache::peek(int key)const{
 const uint8_t* DecodeRawCache::retain(int key,const uint8_t* source,uint64_t bytes){
     if(key<0 || !source || !bytes || bytes>stride_)throw std::invalid_argument("decode raw cache blob");
     if(const auto* present=find(key))return present;
+    if(admit_2hit_ && static_cast<size_t>(key)<seen_epoch_.size()){
+        const uint32_t prev=seen_epoch_[key];
+        const uint32_t now=++touch_clock_;
+        seen_epoch_[key]=now;
+        // 2-hit admission filter: skip D2D copy on first-touch cold misses (or stale >2048 misses ago);
+        // caller runs directly from the ring slot without extra VRAM bandwidth waste.
+        if(prev==0 || (now-prev)>2048u)return source;
+    }
     const size_t slot=std::min_element(ages_.begin(),ages_.begin()+active())-ages_.begin();
     gpu_check(cudaMemcpyAsync(slots_[slot],source,bytes,cudaMemcpyDeviceToDevice,stream_));
     keys_[slot]=key;ages_[slot]=++clock_;return slots_[slot];
@@ -46,6 +57,7 @@ void DecodeRawCache::clear(cudaStream_t overwrite){
     gpu_check(cudaEventRecord(consumed_.value,stream_));
     gpu_check(cudaStreamWaitEvent(overwrite,consumed_.value,0));
     std::fill(keys_.begin(),keys_.end(),-1);std::fill(ages_.begin(),ages_.end(),0);clock_=0;
+    std::fill(seen_epoch_.begin(),seen_epoch_.end(),0);touch_clock_=0;
 }
 
 ExpertPipeline::ExpertPipeline(void* device,Pinned& host,uint64_t stride,int slots,cudaStream_t upload)

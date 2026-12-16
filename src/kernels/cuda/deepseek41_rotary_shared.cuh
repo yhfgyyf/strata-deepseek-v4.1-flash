@@ -9,8 +9,13 @@ static bool shared_shape(int heads,int dim,int tokens) {
         (heads==32&&dim==128&&(tokens==1||tokens>=128))||
         (heads==64&&dim==512&&tokens>=128);
 }
+#if defined(__CUDACC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 11070
+#define STRATA_ROTARY_GRID_CONST const __grid_constant__
+#else
+#define STRATA_ROTARY_GRID_CONST const
+#endif
 static __global__ void rotate_shared(float* x,int heads,int dim,int64_t start,int step,
-                                    RotaryFrequencies f,bool inverse) {
+                                    STRATA_ROTARY_GRID_CONST RotaryFrequencies f,bool inverse) {
     __shared__ float sine[32],cosine[32];
     const int token=blockIdx.x;
     if(threadIdx.x<32){

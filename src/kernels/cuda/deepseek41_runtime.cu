@@ -284,6 +284,15 @@ __global__ void init_kernel(const void* w, int type, const int* ids, const float
         if (i % 20480 < 4) pre[t * 4 + i % 20480] = i % 20480 == 0 ? 1.f : 0.f;
     }
 }
+__global__ void init_bf16_kernel(const void* w, int type, const int* ids, const float* pixels,
+                                 const uint8_t* image, uint16_t* h_bf, float* pre, int tokens) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < int64_t(tokens) * 20480; i += int64_t(gridDim.x) * blockDim.x) {
+        const int t = i / 20480, d = i % 5120;
+        const float val = image && image[t] ? pixels[int64_t(t) * 5120 + d] : embedding_value(w, type, int64_t(ids[t]) * 5120 + d);
+        reinterpret_cast<__nv_bfloat16*>(h_bf)[i] = __float2bfloat16_rn(val);
+        if (i % 20480 < 4) pre[t * 4 + i % 20480] = i % 20480 == 0 ? 1.f : 0.f;
+    }
+}
 __global__ void mean_kernel(const float* h, float* out, int64_t n) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x) {
         const int64_t base = (i / 5120) * 20480 + i % 5120;
@@ -310,6 +319,233 @@ __global__ void combine_kernel(const float* parts, const int* ids, const float* 
         out[i] = sum + shared[i];
     }
 }
+__global__ void combine_bf16_kernel(const uint16_t* __restrict__ parts, const int* __restrict__ ids,
+                                    const float* __restrict__ shared, float* __restrict__ out, int top, bool round_bf16) {
+    const int t = int(blockIdx.x);
+    __shared__ int s_order[8];
+    if (threadIdx.x == 0) {
+        for (int k = 0; k < top; ++k) s_order[k] = k;
+        for (int k = 1; k < top; ++k)
+            for (int j = k; j && ids[t * top + s_order[j]] < ids[t * top + s_order[j - 1]]; --j) {
+                const int a = s_order[j]; s_order[j] = s_order[j - 1]; s_order[j - 1] = a;
+            }
+    }
+    __syncthreads();
+    const int64_t base = int64_t(t) * 5120;
+    for (int d = int(threadIdx.x) * 4; d < 5120; d += 256 * 4) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        for (int k = 0; k < top; ++k) {
+            const uint2 v = *reinterpret_cast<const uint2*>(parts + (int64_t(t) * top + s_order[k]) * 5120 + d);
+            const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+            const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+            s0 += f01.x; s1 += f01.y; s2 += f23.x; s3 += f23.y;
+        }
+        const float4 sh = *reinterpret_cast<const float4*>(shared + base + d);
+        float4 res = {s0 + sh.x, s1 + sh.y, s2 + sh.z, s3 + sh.w};
+        if (round_bf16) {
+            res.x = __bfloat162float(__float2bfloat16_rn(res.x));
+            res.y = __bfloat162float(__float2bfloat16_rn(res.y));
+            res.z = __bfloat162float(__float2bfloat16_rn(res.z));
+            res.w = __bfloat162float(__float2bfloat16_rn(res.w));
+        }
+        *reinterpret_cast<float4*>(out + base + d) = res;
+    }
+}
+// Fused Layer-Major Dual-Chunk epilogue: combines BF16 routed parts + shared_out + hc_post_bf16 for BOTH
+// chunks while simultaneously stashing Chunk 1's updated residual into h_bf16_lo/hi and writing Chunk 0's
+// updated residual into work_h. Eliminates branch0/work.branch R/W and 2.6 GB/layer of work_h R/W; bit-exact.
+__global__ void dual_combine_hc_post_swap_bf16_kernel(
+    const uint16_t* __restrict__ parts0, const int* __restrict__ ids0, const float* __restrict__ shared0,
+    const float* __restrict__ post0, const float* __restrict__ comb0, int n0,
+    const uint16_t* __restrict__ parts1, const int* __restrict__ ids1, const float* __restrict__ shared1,
+    const float* __restrict__ post1, const float* __restrict__ comb1, int n1,
+    float* __restrict__ work_h, uint16_t* __restrict__ h_bf16_lo, uint16_t* __restrict__ h_bf16_hi,
+    int split_tok, int top) {
+    const int t = int(blockIdx.x), tid = int(threadIdx.x);
+    __shared__ int s_ord0[8], s_ord1[8];
+    __shared__ float s_post0[4], s_comb0[16], s_post1[4], s_comb1[16];
+    if (tid == 0 && t < n0) {
+        for (int k = 0; k < top; ++k) s_ord0[k] = k;
+        for (int k = 1; k < top; ++k)
+            for (int j = k; j && ids0[t * top + s_ord0[j]] < ids0[t * top + s_ord0[j - 1]]; --j) {
+                const int a = s_ord0[j]; s_ord0[j] = s_ord0[j - 1]; s_ord0[j - 1] = a;
+            }
+    }
+    if (tid == 1 && t < n1) {
+        for (int k = 0; k < top; ++k) s_ord1[k] = k;
+        for (int k = 1; k < top; ++k)
+            for (int j = k; j && ids1[t * top + s_ord1[j]] < ids1[t * top + s_ord1[j - 1]]; --j) {
+                const int a = s_ord1[j]; s_ord1[j] = s_ord1[j - 1]; s_ord1[j - 1] = a;
+            }
+    }
+    if (tid < 4) {
+        if (t < n0) s_post0[tid] = post0[t * 4 + tid];
+        if (t < n1) s_post1[tid] = post1[t * 4 + tid];
+    }
+    if (tid < 16) {
+        if (t < n0) s_comb0[tid] = comb0[t * 16 + tid];
+        if (t < n1) s_comb1[tid] = comb1[t * 16 + tid];
+    }
+    __syncthreads();
+    const bool has0 = t < n0, has1 = t < n1;
+    float* hf = work_h + int64_t(t) * 20480;
+    uint16_t* hbf = (t < split_tok) ? (h_bf16_lo + int64_t(t) * 20480) : (h_bf16_hi + int64_t(t - split_tok) * 20480);
+    const int64_t base = int64_t(t) * 5120;
+    for (int d = tid * 4; d < 5120; d += 256 * 4) {
+        uint2 out1_bf[4];
+        if (has1) {
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+            for (int k = 0; k < top; ++k) {
+                const uint2 v = *reinterpret_cast<const uint2*>(parts1 + (int64_t(t) * top + s_ord1[k]) * 5120 + d);
+                const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+                const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+                s0 += f01.x; s1 += f01.y; s2 += f23.x; s3 += f23.y;
+            }
+            const float4 sh = *reinterpret_cast<const float4*>(shared1 + base + d);
+            const float b0 = __bfloat162float(__float2bfloat16_rn(s0 + sh.x));
+            const float b1 = __bfloat162float(__float2bfloat16_rn(s1 + sh.y));
+            const float b2 = __bfloat162float(__float2bfloat16_rn(s2 + sh.z));
+            const float b3 = __bfloat162float(__float2bfloat16_rn(s3 + sh.w));
+            float4 c1[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) c1[j] = *reinterpret_cast<const float4*>(hf + j * 5120 + d);
+#pragma unroll
+            for (int dst = 0; dst < 4; ++dst) {
+                const float p = s_post1[dst];
+                float v0 = p * b0, v1 = p * b1, v2 = p * b2, v3 = p * b3;
+#pragma unroll
+                for (int src = 0; src < 4; ++src) {
+                    const float w = s_comb1[src * 4 + dst];
+                    v0 += w * c1[src].x; v1 += w * c1[src].y; v2 += w * c1[src].z; v3 += w * c1[src].w;
+                }
+                const __nv_bfloat162 r01 = __floats2bfloat162_rn(v0, v1);
+                const __nv_bfloat162 r23 = __floats2bfloat162_rn(v2, v3);
+                out1_bf[dst] = make_uint2(*reinterpret_cast<const uint32_t*>(&r01), *reinterpret_cast<const uint32_t*>(&r23));
+            }
+        }
+        float4 out0_f[4];
+        if (has0) {
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+            for (int k = 0; k < top; ++k) {
+                const uint2 v = *reinterpret_cast<const uint2*>(parts0 + (int64_t(t) * top + s_ord0[k]) * 5120 + d);
+                const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+                const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+                s0 += f01.x; s1 += f01.y; s2 += f23.x; s3 += f23.y;
+            }
+            const float4 sh = *reinterpret_cast<const float4*>(shared0 + base + d);
+            const float b0 = __bfloat162float(__float2bfloat16_rn(s0 + sh.x));
+            const float b1 = __bfloat162float(__float2bfloat16_rn(s1 + sh.y));
+            const float b2 = __bfloat162float(__float2bfloat16_rn(s2 + sh.z));
+            const float b3 = __bfloat162float(__float2bfloat16_rn(s3 + sh.w));
+            float4 c0[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint2 v = *reinterpret_cast<const uint2*>(hbf + j * 5120 + d);
+                const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+                const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+                c0[j] = make_float4(f01.x, f01.y, f23.x, f23.y);
+            }
+#pragma unroll
+            for (int dst = 0; dst < 4; ++dst) {
+                const float p = s_post0[dst];
+                float v0 = p * b0, v1 = p * b1, v2 = p * b2, v3 = p * b3;
+#pragma unroll
+                for (int src = 0; src < 4; ++src) {
+                    const float w = s_comb0[src * 4 + dst];
+                    v0 += w * c0[src].x; v1 += w * c0[src].y; v2 += w * c0[src].z; v3 += w * c0[src].w;
+                }
+                const float2 r01 = __bfloat1622float2(__floats2bfloat162_rn(v0, v1));
+                const float2 r23 = __bfloat1622float2(__floats2bfloat162_rn(v2, v3));
+                out0_f[dst] = make_float4(r01.x, r01.y, r23.x, r23.y);
+            }
+        }
+        if (has1) {
+#pragma unroll
+            for (int dst = 0; dst < 4; ++dst) *reinterpret_cast<uint2*>(hbf + dst * 5120 + d) = out1_bf[dst];
+        }
+        if (has0) {
+#pragma unroll
+            for (int dst = 0; dst < 4; ++dst) *reinterpret_cast<float4*>(hf + dst * 5120 + d) = out0_f[dst];
+        }
+    }
+}
+// Dual-chunk BF16-resident epilogue: combines BF16 routed parts + shared + hc_post in-place on BOTH
+// h0_bf16 and h1_bf16 with zero swap and zero local stack spill; bit-exact with FP32 BF16-rounded h.
+__global__ void __launch_bounds__(256) dual_combine_hc_post_hbf16_kernel(
+    const uint16_t* __restrict__ parts0, const int* __restrict__ ids0, const float* __restrict__ shared0,
+    const float* __restrict__ post0, const float* __restrict__ comb0, int n0,
+    const uint16_t* __restrict__ parts1, const int* __restrict__ ids1, const float* __restrict__ shared1,
+    const float* __restrict__ post1, const float* __restrict__ comb1, int n1,
+    uint16_t* __restrict__ h0_bf16, uint16_t* __restrict__ h1_bf16, int top) {
+    const int t = int(blockIdx.x), tid = int(threadIdx.x);
+    __shared__ int s_ord0[8], s_ord1[8];
+    __shared__ float s_post0[4], s_comb0[16], s_post1[4], s_comb1[16];
+    if (tid == 0 && t < n0) {
+        for (int k = 0; k < top; ++k) s_ord0[k] = k;
+        for (int k = 1; k < top; ++k)
+            for (int j = k; j && ids0[t * top + s_ord0[j]] < ids0[t * top + s_ord0[j - 1]]; --j) {
+                const int a = s_ord0[j]; s_ord0[j] = s_ord0[j - 1]; s_ord0[j - 1] = a;
+            }
+    }
+    if (tid == 1 && t < n1) {
+        for (int k = 0; k < top; ++k) s_ord1[k] = k;
+        for (int k = 1; k < top; ++k)
+            for (int j = k; j && ids1[t * top + s_ord1[j]] < ids1[t * top + s_ord1[j - 1]]; --j) {
+                const int a = s_ord1[j]; s_ord1[j] = s_ord1[j - 1]; s_ord1[j - 1] = a;
+            }
+    }
+    if (tid < 4) {
+        if (t < n0) s_post0[tid] = post0[t * 4 + tid];
+        if (t < n1) s_post1[tid] = post1[t * 4 + tid];
+    }
+    if (tid < 16) {
+        if (t < n0) s_comb0[tid] = comb0[t * 16 + tid];
+        if (t < n1) s_comb1[tid] = comb1[t * 16 + tid];
+    }
+    __syncthreads();
+    const bool has0 = t < n0, has1 = t < n1;
+    uint16_t* hb0 = h0_bf16 + int64_t(t) * 20480;
+    uint16_t* hb1 = h1_bf16 + int64_t(t) * 20480;
+    const int64_t base = int64_t(t) * 5120;
+    auto update_chunk = [&](const uint16_t* parts, const int* s_ord, const float* shared,
+                            const float* s_post, const float* s_comb, uint16_t* hb, int d) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        for (int k = 0; k < top; ++k) {
+            const uint2 v = *reinterpret_cast<const uint2*>(parts + (int64_t(t) * top + s_ord[k]) * 5120 + d);
+            s0 += __uint_as_float(v.x << 16); s1 += __uint_as_float(v.x & 0xffff0000u);
+            s2 += __uint_as_float(v.y << 16); s3 += __uint_as_float(v.y & 0xffff0000u);
+        }
+        const float4 sh = *reinterpret_cast<const float4*>(shared + base + d);
+        const float b0 = __bfloat162float(__float2bfloat16_rn(s0 + sh.x));
+        const float b1 = __bfloat162float(__float2bfloat16_rn(s1 + sh.y));
+        const float b2 = __bfloat162float(__float2bfloat16_rn(s2 + sh.z));
+        const float b3 = __bfloat162float(__float2bfloat16_rn(s3 + sh.w));
+        float4 c[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint2 v = *reinterpret_cast<const uint2*>(hb + j * 5120 + d);
+            c[j] = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                               __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+        }
+#pragma unroll
+        for (int dst = 0; dst < 4; ++dst) {
+            const float p = s_post[dst];
+            float v0 = p * b0, v1 = p * b1, v2 = p * b2, v3 = p * b3;
+#pragma unroll
+            for (int src = 0; src < 4; ++src) {
+                const float w = s_comb[src * 4 + dst];
+                v0 += w * c[src].x; v1 += w * c[src].y; v2 += w * c[src].z; v3 += w * c[src].w;
+            }
+            const __nv_bfloat162 r01 = __floats2bfloat162_rn(v0, v1);
+            const __nv_bfloat162 r23 = __floats2bfloat162_rn(v2, v3);
+            *reinterpret_cast<uint2*>(hb + dst * 5120 + d) = make_uint2(*reinterpret_cast<const uint32_t*>(&r01), *reinterpret_cast<const uint32_t*>(&r23));
+        }
+    };
+    for (int d = tid * 4; d < 5120; d += 256 * 4) {
+        if (has0) update_chunk(parts0, s_ord0, shared0, s_post0, s_comb0, hb0, d);
+        if (has1) update_chunk(parts1, s_ord1, shared1, s_post1, s_comb1, hb1, d);
+    }
+}
 __global__ void pool_kernel(const float* kv, const float* scores, const float* previous,
                             const float* previous_score, float* out, int64_t n, bool odd) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x) {
@@ -322,7 +558,7 @@ __global__ void pool_kernel(const float* kv, const float* scores, const float* p
     }
 }
 __global__ void rotate_kernel(float* x, int heads, int dim, int tokens, int64_t start, int step,
-                              RotaryFrequencies f, bool inverse) {
+                              STRATA_ROTARY_GRID_CONST RotaryFrequencies f, bool inverse) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < int64_t(tokens) * heads * 32; i += int64_t(gridDim.x) * blockDim.x) {
         const int token = i / (heads * 32), head = (i / 32) % heads, d = i % 32;
         const float angle = float(start + int64_t(token) * step) * f.value[d];
@@ -342,6 +578,23 @@ __global__ void bf_strided_kernel(const float* x,__nv_bfloat16* out,int cols,int
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x)
         out[i] = __float2bfloat16_rn(x[(i / cols) * stride + i % cols]);
 }
+__global__ void bf_contig_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ out, int64_t n4) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += int64_t(gridDim.x) * blockDim.x) {
+        const float4 v = x[i];
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        out[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    }
+}
+__global__ void bf_strided_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ out, int cols4, int64_t stride4, int64_t n4) {
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t row = i / cols4, col = i - row * cols4;
+        const float4 v = x[row * stride4 + col];
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        out[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    }
+}
 __global__ void round_strided_kernel(float* x,int cols,int64_t stride,int64_t n) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x) {
         const int64_t offset = (i / cols) * stride + i % cols;
@@ -354,6 +607,11 @@ cudaError_t init_residual_gpu(const void* w,int type,const int* ids,const float*
                              float* h,float* pre,int tokens,cudaStream_t s) {
     if ((type != 0 && type != 30 && type != 8 && type != 2 && type != 13) || tokens < 1) return cudaErrorInvalidValue;
     init_kernel<<<grid(int64_t(tokens)*20480),256,0,s>>>(w,type,ids,pixels,image,h,pre,tokens); return cudaGetLastError();
+}
+cudaError_t init_residual_bf16_gpu(const void* w,int type,const int* ids,const float* pixels,const uint8_t* image,
+                                   uint16_t* h_bf,float* pre,int tokens,cudaStream_t s) {
+    if ((type != 0 && type != 30 && type != 8 && type != 2 && type != 13) || tokens < 1) return cudaErrorInvalidValue;
+    init_bf16_kernel<<<grid(int64_t(tokens)*20480),256,0,s>>>(w,type,ids,pixels,image,h_bf,pre,tokens); return cudaGetLastError();
 }
 cudaError_t draft_markov_row_gpu(const void* weights,int type,const int* previous,const int* inverse,
                                 float* out,bool bf16,int* status,cudaStream_t stream) {
@@ -405,6 +663,32 @@ cudaError_t scatter_expert_gpu(const float* x,const int* slots,float* parts,int 
 cudaError_t combine_experts_gpu(const float* parts,const int* ids,const float* shared,float* out,int tokens,int top,cudaStream_t s) {
     combine_kernel<<<grid(int64_t(tokens)*5120),256,0,s>>>(parts,ids,shared,out,top,int64_t(tokens)*5120); return cudaGetLastError();
 }
+cudaError_t combine_experts_bf16_gpu(const uint16_t* parts,const int* ids,const float* shared,float* out,int tokens,int top,bool round_bf16,cudaStream_t s) {
+    if (tokens < 1 || top < 1 || top > 8) return cudaErrorInvalidValue;
+    combine_bf16_kernel<<<tokens,256,0,s>>>(parts,ids,shared,out,top,round_bf16); return cudaGetLastError();
+}
+cudaError_t dual_combine_hc_post_swap_bf16_gpu(
+    const uint16_t* parts0, const int* ids0, const float* shared0, const float* post0, const float* comb0, int n0,
+    const uint16_t* parts1, const int* ids1, const float* shared1, const float* post1, const float* comb1, int n1,
+    float* work_h, uint16_t* h_bf16_lo, uint16_t* h_bf16_hi, int split_tok, int top_k, cudaStream_t s) {
+    const int nmax = n0 > n1 ? n0 : n1;
+    if (nmax < 1 || top_k < 1 || top_k > 8) return cudaErrorInvalidValue;
+    dual_combine_hc_post_swap_bf16_kernel<<<nmax, 256, 0, s>>>(
+        parts0, ids0, shared0, post0, comb0, n0, parts1, ids1, shared1, post1, comb1, n1,
+        work_h, h_bf16_lo, h_bf16_hi, split_tok, top_k);
+    return cudaGetLastError();
+}
+cudaError_t dual_combine_hc_post_hbf16_gpu(
+    const uint16_t* parts0, const int* ids0, const float* shared0, const float* post0, const float* comb0, int n0,
+    const uint16_t* parts1, const int* ids1, const float* shared1, const float* post1, const float* comb1, int n1,
+    uint16_t* h0_bf16, uint16_t* h1_bf16, int top_k, cudaStream_t s) {
+    const int nmax = n0 > n1 ? n0 : n1;
+    if (nmax < 1 || top_k < 1 || top_k > 8) return cudaErrorInvalidValue;
+    dual_combine_hc_post_hbf16_kernel<<<nmax, 256, 0, s>>>(
+        parts0, ids0, shared0, post0, comb0, n0, parts1, ids1, shared1, post1, comb1, n1,
+        h0_bf16, h1_bf16, top_k);
+    return cudaGetLastError();
+}
 cudaError_t pool_groups_gpu(const float* kv,const float* gate,const float* previous,const float* previous_gate,
                            float* out,int groups,bool odd,cudaStream_t s) {
     if (groups < 1) return cudaErrorInvalidValue;
@@ -423,6 +707,15 @@ cudaError_t window_slots_gpu(int64_t* slots,int tokens,int previous,cudaStream_t
 }
 cudaError_t to_bf16_strided_gpu(const float* x,uint16_t* out,int tokens,int cols,int64_t stride,cudaStream_t s) {
     if (tokens < 1 || cols < 1 || stride < cols) return cudaErrorInvalidValue;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(x) & 15) == 0) && ((reinterpret_cast<uintptr_t>(out) & 7) == 0);
+    if (aligned && (cols & 3) == 0 && (stride & 3) == 0) {
+        const int64_t n4 = int64_t(tokens) * (cols >> 2);
+        if (stride == cols)
+            bf_contig_vec4_kernel<<<grid(n4), 256, 0, s>>>(reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(out), n4);
+        else
+            bf_strided_vec4_kernel<<<grid(n4), 256, 0, s>>>(reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(out), cols >> 2, stride >> 2, n4);
+        return cudaGetLastError();
+    }
     bf_strided_kernel<<<grid(int64_t(tokens)*cols),256,0,s>>>(x,reinterpret_cast<__nv_bfloat16*>(out),cols,stride,int64_t(tokens)*cols);
     return cudaGetLastError();
 }

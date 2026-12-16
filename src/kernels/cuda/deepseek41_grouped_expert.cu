@@ -24,6 +24,7 @@ struct Desc { const uint8_t* packed; int offset, tokens; };
 struct Work { Desc g[kMaxGroups]; int first[kMaxGroups + 1]; int count; };
 
 template<int Type> struct Fmt;
+template<> struct Fmt<11> { static constexpr int bytes = sizeof(block_q3_K); };
 template<> struct Fmt<16> { static constexpr int bytes = sizeof(block_iq2_xxs); };
 template<> struct Fmt<17> { static constexpr int bytes = sizeof(block_iq2_xs); };
 template<> struct Fmt<22> { static constexpr int bytes = sizeof(block_iq2_s); };
@@ -68,6 +69,19 @@ __device__ __forceinline__ void decode8(const uint8_t* blk, int ib, int il, floa
         const int q = b.qs[4 * ib + il] | ((b.qh[ib] << (8 - 2 * il)) & 0x300);
         const float d = float(b.d) * (0.5f + ((b.scales[ib] >> (4 * (il / 2))) & 15)) * 0.25f;
         decode_iq2<Type>(d, b.qs[32 + 4 * ib + il], iq2_levels::iq2s_selectors[q], out);
+    } else if constexpr (Type == 11) {
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk + 108));
+        const int half = ib >> 2, qtr = ib & 3, sh = 2 * qtr;
+        const int s = 2 * ib + (il >> 1);
+        const int raw_s = ((blk[96 + (s & 7)] >> ((s >> 3) * 4)) & 15) | (((blk[104 + (s & 3)] >> ((s >> 2) * 2)) & 3) << 4);
+        const float scale = d * float(raw_s - 32);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int pos = 8 * il + j;
+            const int low = (blk[32 + 32 * half + pos] >> sh) & 3;
+            const int code = low - ((blk[pos] & (1 << ib)) ? 0 : 4);
+            out[j] = bf16r(scale * float(code));
+        }
     } else {
         static_assert(Type == 18);
         const auto& b = *reinterpret_cast<const block_iq3_xxs*>(blk);
@@ -352,10 +366,103 @@ __device__ __forceinline__ void lane_decode(const LaneBlock<Type>& r, int i, int
         decode_iq2<Type>(d, ksign(q >> 9), iq2_levels::iq2xs_selectors[q & 511], out);
     }
 }
+__device__ __forceinline__ uint32_t lds16_g(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+__device__ __forceinline__ uint32_t lds32u_g(const uint8_t* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 3) ? (lds16_g(p) | (lds16_g(p + 2) << 16)) : *reinterpret_cast<const uint32_t*>(p);
+}
+// Q3_K (Type 11) BF16 Tensor Core with algebraic scale hoisting (natural K-order):
+// q in [-4, +3] is exact in BF16; each 16-element Q3_K scale group matches m16n8k16 K=16,
+// keeping the full FP32 scale d*(s-32) outside MMA (rel_L2 ~2.6e-5 vs exact FP32 Q3_K).
+__device__ __forceinline__ void q3k_decode4_q_bf16(uint32_t u4, uint32_t& p01, uint32_t& p23) {
+    const float f0 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7540u)) - 8388612.0f;
+    const float f1 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7541u)) - 8388612.0f;
+    const float f2 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7542u)) - 8388612.0f;
+    const float f3 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7543u)) - 8388612.0f;
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(f0, f1), h1 = __floats2bfloat162_rn(f2, f3);
+    p01 = *reinterpret_cast<const uint32_t*>(&h0);
+    p23 = *reinterpret_cast<const uint32_t*>(&h1);
+}
+template<int Blocks, bool CG = false>
+__device__ __forceinline__ void q3k_mma_rows(const uint8_t* ra, const uint8_t* rb, const uint16_t* xr, bool valid, int c,
+                                             int first, float (&acc)[4]) {
+    auto get_s = [](float d, uint32_t l0, uint32_t l1, uint32_t hi, int g16) -> float {
+        const uint32_t lw = (g16 & 4) ? l1 : l0;
+        const uint32_t lo = (lw >> (8 * (g16 & 3) + 4 * (g16 >> 3))) & 15u;
+        const uint32_t h2 = (hi >> (8 * (g16 & 3) + 2 * (g16 >> 2))) & 3u;
+        return d * float(int(lo | (h2 << 4)) - 32);
+    };
+#pragma unroll 1
+    for (int sb = first; sb < Blocks; sb += 4) {
+        const uint8_t* ba = ra + sb * 110;
+        const uint8_t* bb = rb + sb * 110;
+        const uint32_t hma0 = lds16_g(ba + 2 * c) | (lds16_g(ba + 8 + 2 * c) << 16);
+        const uint32_t hma1 = lds16_g(ba + 16 + 2 * c) | (lds16_g(ba + 24 + 2 * c) << 16);
+        const uint32_t hmb0 = lds16_g(bb + 2 * c) | (lds16_g(bb + 8 + 2 * c) << 16);
+        const uint32_t hmb1 = lds16_g(bb + 16 + 2 * c) | (lds16_g(bb + 24 + 2 * c) << 16);
+        const uint32_t qsa00 = lds16_g(ba + 32 + 2 * c) | (lds16_g(ba + 40 + 2 * c) << 16);
+        const uint32_t qsa01 = lds16_g(ba + 48 + 2 * c) | (lds16_g(ba + 56 + 2 * c) << 16);
+        const uint32_t qsa10 = lds16_g(ba + 64 + 2 * c) | (lds16_g(ba + 72 + 2 * c) << 16);
+        const uint32_t qsa11 = lds16_g(ba + 80 + 2 * c) | (lds16_g(ba + 88 + 2 * c) << 16);
+        const uint32_t qsb00 = lds16_g(bb + 32 + 2 * c) | (lds16_g(bb + 40 + 2 * c) << 16);
+        const uint32_t qsb01 = lds16_g(bb + 48 + 2 * c) | (lds16_g(bb + 56 + 2 * c) << 16);
+        const uint32_t qsb10 = lds16_g(bb + 64 + 2 * c) | (lds16_g(bb + 72 + 2 * c) << 16);
+        const uint32_t qsb11 = lds16_g(bb + 80 + 2 * c) | (lds16_g(bb + 88 + 2 * c) << 16);
+        const float da = __half2float(__ushort_as_half(lds16_g(ba + 108)));
+        const float db = __half2float(__ushort_as_half(lds16_g(bb + 108)));
+        const uint32_t sa_l0 = lds32u_g(ba + 96), sa_l1 = lds32u_g(ba + 100), sa_hi = lds32u_g(ba + 104);
+        const uint32_t sb_l0 = lds32u_g(bb + 96), sb_l1 = lds32u_g(bb + 100), sb_hi = lds32u_g(bb + 104);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t qa0 = half ? qsa10 : qsa00, qa1 = half ? qsa11 : qsa01;
+            const uint32_t qb0 = half ? qsb10 : qsb00, qb1 = half ? qsb11 : qsb01;
+#pragma unroll
+            for (int qtr = 0; qtr < 4; ++qtr) {
+                const int ib = half * 4 + qtr, sh = 2 * qtr;
+                {
+                    const uint32_t ua = ((qa0 >> sh) & 0x03030303u) | (((hma0 >> ib) & 0x01010101u) << 2);
+                    const uint32_t ub = ((qb0 >> sh) & 0x03030303u) | (((hmb0 >> ib) & 0x01010101u) << 2);
+                    uint32_t a0, a2, b0, b2;
+                    q3k_decode4_q_bf16(ua, a0, a2);
+                    q3k_decode4_q_bf16(ub, b0, b2);
+                    const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(xr + sb * 256 + ib * 32 + 2 * c);
+                    const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(xr + sb * 256 + ib * 32 + 8 + 2 * c);
+                    const uint32_t x0 = valid ? (CG ? __ldcg(xp0) : *xp0) : 0u;
+                    const uint32_t x1 = valid ? (CG ? __ldcg(xp1) : *xp1) : 0u;
+                    float tmp[4] = {};
+                    mma16816(tmp, a0, b0, a2, b2, x0, x1);
+                    const float Sa = get_s(da, sa_l0, sa_l1, sa_hi, 2 * ib);
+                    const float Sb = get_s(db, sb_l0, sb_l1, sb_hi, 2 * ib);
+                    acc[0] = fmaf(Sa, tmp[0], acc[0]); acc[1] = fmaf(Sa, tmp[1], acc[1]);
+                    acc[2] = fmaf(Sb, tmp[2], acc[2]); acc[3] = fmaf(Sb, tmp[3], acc[3]);
+                }
+                {
+                    const uint32_t ua = ((qa1 >> sh) & 0x03030303u) | (((hma1 >> ib) & 0x01010101u) << 2);
+                    const uint32_t ub = ((qb1 >> sh) & 0x03030303u) | (((hmb1 >> ib) & 0x01010101u) << 2);
+                    uint32_t a0, a2, b0, b2;
+                    q3k_decode4_q_bf16(ua, a0, a2);
+                    q3k_decode4_q_bf16(ub, b0, b2);
+                    const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(xr + sb * 256 + ib * 32 + 16 + 2 * c);
+                    const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(xr + sb * 256 + ib * 32 + 24 + 2 * c);
+                    const uint32_t x0 = valid ? (CG ? __ldcg(xp0) : *xp0) : 0u;
+                    const uint32_t x1 = valid ? (CG ? __ldcg(xp1) : *xp1) : 0u;
+                    float tmp[4] = {};
+                    mma16816(tmp, a0, b0, a2, b2, x0, x1);
+                    const float Sa = get_s(da, sa_l0, sa_l1, sa_hi, 2 * ib + 1);
+                    const float Sb = get_s(db, sb_l0, sb_l1, sb_hi, 2 * ib + 1);
+                    acc[0] = fmaf(Sa, tmp[0], acc[0]); acc[1] = fmaf(Sa, tmp[1], acc[1]);
+                    acc[2] = fmaf(Sb, tmp[2], acc[2]); acc[3] = fmaf(Sb, tmp[3], acc[3]);
+                }
+            }
+        }
+    }
+}
 // Superblocks sb = first, first+step, ... of rows (ra, rb).
 template<int Type, int Blocks, bool Wide = false>
 __device__ __forceinline__ void mma_rows(const uint8_t* ra, const uint8_t* rb, const uint16_t* xr, bool valid, int c,
                                          int first, float (&acc)[4]) {
+    if constexpr (Type == 11) {
+        q3k_mma_rows<Blocks, false>(ra, rb, xr, valid, c, first, acc);
+    } else {
 #pragma unroll
     for (int j = 0; j < (Blocks + 3) / 4; ++j) {
         const int sb = first + 4 * j;
@@ -402,6 +509,7 @@ __device__ __forceinline__ void mma_rows(const uint8_t* ra, const uint8_t* rb, c
             for (int h = 0; h < 2; ++h)
                 mma16816(acc, wa[2 * h], wb[2 * h], wa[2 * h + 1], wb[2 * h + 1], xw[2 * h], xw[2 * h + 1]);
         }
+    }
     }
 }
 // A block owns 16 rows; warp w accumulates superblocks w, w+4, ...; partial tiles are added
@@ -460,7 +568,7 @@ __global__ void __launch_bounds__(128) mma_down_kernel(Work w, size_t down_offse
     const int lane = threadIdx.x & 31, gid = lane >> 2, c = lane & 3, warp = threadIdx.x >> 5;
     const int row = (blockIdx.x - w.first[gi]) * 16 + gid;
     const bool valid = gid < g.tokens;
-    const uint16_t* xr = activation + int64_t(g.offset + (valid ? gid : 0)) * 2304 + 64 * c;
+    const uint16_t* xr = activation + int64_t(g.offset + (valid ? gid : 0)) * 2304 + (Type == 11 ? 0 : 64 * c);
     constexpr int RB = 9 * Fmt<Type>::bytes;
     const uint8_t* da = g.packed + down_offset + size_t(row) * RB;
     float acc[1][4] = {};
@@ -582,6 +690,9 @@ __device__ __forceinline__ void ws_sub(const WsLane<Type>& r, int i, const uint6
 template<int Type, int Blocks, bool CG = false>
 __device__ __forceinline__ void ws_rows(const uint8_t* ra, const uint8_t* rb, const uint16_t* xr, bool valid, int c, int first,
                                         const uint64_t* sel, const uint4* lut, float (&acc)[4]) {
+    if constexpr (Type == 11) {
+        q3k_mma_rows<Blocks, CG>(ra, rb, xr, valid, c, first, acc);
+    } else {
 #pragma unroll 1
     for (int sb = first; sb < Blocks; sb += 4) {
         uint4 xb[8];
@@ -622,6 +733,7 @@ __device__ __forceinline__ void ws_rows(const uint8_t* ra, const uint8_t* rb, co
             }
         }
     }
+    }
 }
 __device__ __forceinline__ void ws_reduce(float (&acc)[4], float* part, int wg, int bar) {
     const int lane = threadIdx.x & 31;
@@ -640,9 +752,10 @@ __device__ __forceinline__ void ws_reduce(float (&acc)[4], float* part, int wg, 
 struct WsWork { Desc g[kMaxGroups]; int count; };
 template<int Type, bool GU, int T = 1> __host__ __device__ constexpr int ws_slot() { return 16 * T * (GU ? 20 : 9) * Fmt<Type>::bytes; }
 template<int Type> __host__ __device__ constexpr int ws_selectors() { return Type == 16 ? 256 : Type == 17 ? 512 : Type == 22 ? 1024 : 0; }
+template<int Type> __host__ __device__ constexpr int ws_lut() { return Type == 11 ? 0 : 384; }
 template<int Type, bool GU, int NS, int G, int T = 1>
 __host__ __device__ constexpr size_t ws_smem() {
-    return size_t(NS) * ws_slot<Type, GU, T>() + 384 * 16 + ws_selectors<Type>() * 8 + size_t(NS) * T * 4 * 4 * 32 * 4 + 2 * NS * 8 + NS * 8;
+    return size_t(NS) * ws_slot<Type, GU, T>() + ws_selectors<Type>() * 8 + size_t(NS) * T * 4 * 4 * 32 * 4 + 2 * NS * 8 + NS * 8;
 }
 template<int Type, bool GU, int NS, int G, int T = 1>
 __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_t up_offset, size_t offset, const uint16_t* x,
@@ -654,8 +767,7 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
     static_assert(SLOT % 16 == 0 && (8 * RB) % 16 == 0, "bulk copy granularity");
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* ring = smem;
-    uint4* lut = reinterpret_cast<uint4*>(smem + NS * SLOT);
-    uint64_t* sel = reinterpret_cast<uint64_t*>(lut + 384);
+    uint64_t* sel = reinterpret_cast<uint64_t*>(smem + NS * SLOT);
     float* part = reinterpret_cast<float*>(sel + ws_selectors<Type>());           // [NS][T][4 roles][4][32]
     uint64_t* full = reinterpret_cast<uint64_t*>(part + NS * T * 4 * 4 * 32);
     uint64_t* empty = full + NS;
@@ -666,13 +778,6 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int items = w.count * PER;
     const int mine = items > int(blockIdx.x) ? (items - 1 - int(blockIdx.x)) / int(gridDim.x) + 1 : 0;
-    for (int e = threadIdx.x; e < 384; e += blockDim.x) {
-        const uint32_t s = e < 128 ? ksign(uint32_t(e)) : uint32_t(e - 128);
-        uint32_t m[4];
-#pragma unroll
-        for (int p = 0; p < 4; ++p) m[p] = (((s >> (2 * p)) & 1u) << 15) | (((s >> (2 * p + 1)) & 1u) << 31);
-        lut[e] = make_uint4(m[0], m[1], m[2], m[3]);
-    }
     if constexpr (ws_selectors<Type>() > 0) {
         const uint64_t* table = Type == 16 ? iq2_levels::iq2xxs_selectors : Type == 17 ? iq2_levels::iq2xs_selectors : iq2_levels::iq2s_selectors;
         for (int e = threadIdx.x; e < ws_selectors<Type>(); e += blockDim.x) sel[e] = table[e];
@@ -712,12 +817,12 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
         while (seq[slot] != j) __nanosleep(32);
         mbar_wait(full + slot, (j / NS) & 1);
         const uint16_t* xr = GU ? x + (valid ? int64_t(token_rows[g.offset + gid]) * 5120 : 0) + 64 * c
-                                : x + int64_t(g.offset + (valid ? gid : 0)) * 2304 + 64 * c;
+                                : x + int64_t(g.offset + (valid ? gid : 0)) * 2304 + (Type == 11 ? 0 : 64 * c);
         float acc[T][4] = {};
 #pragma unroll
         for (int tt = 0; tt < T; ++tt) {
             const uint8_t* ra = ring + slot * SLOT + (16 * tt + gid) * RB;
-            ws_rows<Type, BLOCKS>(ra, ra + 8 * RB, xr, valid, c, role, sel, lut, acc[tt]);
+            ws_rows<Type, BLOCKS>(ra, ra + 8 * RB, xr, valid, c, role, sel, nullptr, acc[tt]);
         }
         // Role r's partial is warp r's partial of mma_rows; the last of the four reduces in role order.
         float* sp = part + slot * T * 4 * 4 * 32;
@@ -874,7 +979,7 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) wsf_kernel(WsWork w, size
             __syncwarp();
             __threadfence();
             const uint8_t* ra = ring + slot * SLOT + gid * RBD;
-            const uint16_t* xr = activation + int64_t(g.offset + (valid ? gid : 0)) * 2304 + 64 * c;
+            const uint16_t* xr = activation + int64_t(g.offset + (valid ? gid : 0)) * 2304 + (DT == 11 ? 0 : 64 * c);
             if constexpr (DT == 18) ws_rows<18, 9, true>(ra, ra + 8 * RBD, xr, valid, c, role, nullptr, lut, acc);
             else ws_rows<DT, 9, true>(ra, ra + 8 * RBD, xr, valid, c, role, dsel, lut, acc);
         }
@@ -981,22 +1086,22 @@ void expert_grouped_ws_fused_set_enabled(bool value) { grouped_ws_fused.store(va
 bool expert_grouped_mma_enabled() { return grouped_mma.load(); }
 bool expert_grouped_enabled() { return grouped_enabled.load(); }
 bool expert_grouped_supported(uint32_t gu, uint32_t down) {
-    return (gu == 16 || gu == 17 || gu == 22) && (down == 16 || down == 17 || down == 18 || down == 22);
+    return (gu == 16 || gu == 17 || gu == 22) && (down == 11 || down == 16 || down == 17 || down == 18 || down == 22);
 }
 
 cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups, int count, uint32_t gu_type, uint32_t down_type,
                                size_t up_offset, size_t down_offset, const float* x, const int* token_rows,
                                const float* routing, const int* slots, float* activation, float* parts, int tokens,
-                               void* scratch, size_t scratch_bytes, cudaStream_t stream) {
+                               void* scratch, size_t scratch_bytes, cudaStream_t stream, bool x_is_bf16) {
     if (!groups || count < 1 || count > kMaxGroups || !expert_grouped_supported(gu_type, down_type) || tokens < 1 ||
-        tokens > 8 || !x || !token_rows || !routing || !slots || !activation || !parts ||
+        tokens > 128 || !x || !token_rows || !routing || !slots || !activation || !parts ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(activation)) & 15))
         return cudaErrorInvalidValue;
     Work gu[9], dn[9];
     for (int n = 1; n <= 8; ++n) gu[n].count = dn[n].count = 0;
     for (int i = 0; i < count; ++i) {
         const int n = groups[i].tokens;
-        if (!groups[i].packed || (reinterpret_cast<uintptr_t>(groups[i].packed) & 1) || n < 1 || n > tokens ||
+        if (!groups[i].packed || (reinterpret_cast<uintptr_t>(groups[i].packed) & 1) || n < 1 || n > 8 || n > tokens ||
             groups[i].offset < 0 || groups[i].offset + n > tokens * 6)
             return cudaErrorInvalidValue;
         Work& a = gu[n];
@@ -1020,7 +1125,8 @@ cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups, int count, uint3
         mg.first[count] = count * (2304 / 16);
         md.first[count] = count * (5120 / 16);
         const bool wd = grouped_mma_wide.load();
-        to_bf16_kernel4<<<(tokens * 5120 / 4 + 255) / 256, 256, 0, stream>>>(x, static_cast<uint16_t*>(scratch), tokens * 5120);
+        if (!x_is_bf16)
+            to_bf16_kernel4<<<(tokens * 5120 / 4 + 255) / 256, 256, 0, stream>>>(x, static_cast<uint16_t*>(scratch), tokens * 5120);
         auto* act = reinterpret_cast<uint16_t*>(activation);
         static const bool ws_device = [] { int d = 0, v = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, d); return v >= 9; }();
         if (ws_device && grouped_ws.load() && !wd && (up_offset & 15) == 0 && (down_offset & 15) == 0) {
@@ -1048,6 +1154,7 @@ cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups, int count, uint3
                     case 22: ws_launch<22, true, 3, 2>(ws, up_offset, 0, xs, token_rows, routing, slots, act, parts, stream); break;
                 }
                 switch (down_type) {
+                    case 11: ws_launch<11, false, 5, 3, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
                     case 16: ws_launch<16, false, 8, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
                     case 17: ws_launch<17, false, 7, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
                     case 18: ws_launch<18, false, 5, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
@@ -1065,7 +1172,7 @@ cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups, int count, uint3
         switch (down_type) {
 #define D(T) case T: if (T == 16 && wd) mma_down_kernel<T, true><<<md.first[count], 128, 0, stream>>>(md, down_offset, act, slots, parts); \
                      else mma_down_kernel<T, false><<<md.first[count], 128, 0, stream>>>(md, down_offset, act, slots, parts); break;
-            D(16) D(17) D(18) D(22)
+            D(11) D(16) D(17) D(18) D(22)
 #undef D
         }
         return cudaGetLastError();
@@ -1088,7 +1195,7 @@ cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups, int count, uint3
         switch (down_type) {
 #define D(T) case T: if (b) launch_down<T, true>(n, dn[n], down_offset, activation, slots, parts, stream); \
                      else launch_down<T, false>(n, dn[n], down_offset, activation, slots, parts, stream); break;
-            D(16) D(17) D(18) D(22)
+            D(11) D(16) D(17) D(18) D(22)
 #undef D
         }
     }

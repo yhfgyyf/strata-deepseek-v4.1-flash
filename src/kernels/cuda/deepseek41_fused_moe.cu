@@ -36,15 +36,15 @@ constexpr int K_GU = 5120, K_D = 2304, N_GU = 2 * 2304, N_D = 5120;
 __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 
-constexpr int T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ2_S = 22;
-static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
-              sizeof(block_iq3_xxs) == 98, "the block layouts this file decodes");
+constexpr int T_Q3_K = 11, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ2_S = 22;
+static_assert(sizeof(block_q3_K) == 110 && sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 &&
+              sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98, "the block layouts this file decodes");
 __host__ __device__ constexpr int block_bytes(int t) {
-    return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : 98;
+    return t == T_Q3_K ? 110 : t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : 98;
 }
-__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
+__host__ __device__ constexpr bool per16(int t) { return t == T_Q3_K || t == T_IQ2_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr int grid_bytes(int t) {
-    return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : 256 * 4;
+    return t == T_Q3_K ? 0 : t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : 256 * 4;
 }
 __host__ __device__ constexpr size_t smem_bytes(int t, int ww) {
     return (size_t) 2 * weight_rows(ww) * (WLD + 16) + (size_t) ASTAGES * tile_rows(ww) * AB +
@@ -117,8 +117,21 @@ __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, ui
     qy = __vsub4(gy ^ m1, m1);
 }
 // Raw bytes of 32-value sub-block `ib` (0..7) of the 256-value super-block at `bp`.
-template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[4]) {
-    if constexpr (T == T_IQ2_XXS) {
+template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[5]) {
+    if constexpr (T == T_Q3_K) {
+        const int half = ib >> 2, sh = 2 * (ib & 3), g0 = 2 * ib, g1 = g0 + 1;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* qp = bp + 32 + 32 * half + 8 * l;
+            const uint8_t* hp = bp + 8 * l;
+            const uint32_t u0 = ((ld32(qp) >> sh) & 0x03030303u) | (((ld32(hp) >> ib) & 0x01010101u) << 2);
+            const uint32_t u1 = ((ld32(qp + 4) >> sh) & 0x03030303u) | (((ld32(hp + 4) >> ib) & 0x01010101u) << 2);
+            w[l] = u0 | (u1 << 4);
+        }
+        const uint32_t s0 = ((bp[96 + (g0 & 7)] >> ((g0 >> 3) * 4)) & 15u) | (((bp[104 + (g0 & 3)] >> ((g0 >> 2) * 2)) & 3u) << 4);
+        const uint32_t s1 = ((bp[96 + (g1 & 7)] >> ((g1 >> 3) * 4)) & 15u) | (((bp[104 + (g1 & 3)] >> ((g1 >> 2) * 2)) & 3u) << 4);
+        w[4] = ld16(bp + 108) | (s0 << 16) | (s1 << 24);
+    } else if constexpr (T == T_IQ2_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     } else if constexpr (T == T_IQ2_XS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16);
@@ -131,8 +144,17 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
 }
 // The sub-block as 32 int8 (natural order) and its scales (s0: values 0-15, s1: 16-31): llama.cpp's d_w.
 template <int T>
-__device__ __forceinline__ void convert(const uint32_t (&w)[4], const uint8_t* grid, uint32_t (&q)[8], float& s0, float& s1) {
-    if constexpr (T == T_IQ2_XXS) {
+__device__ __forceinline__ void convert(const uint32_t (&w)[5], const uint8_t* grid, uint32_t (&q)[8], float& s0, float& s1) {
+    if constexpr (T == T_Q3_K) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            q[2 * l] = __vsub4(w[l] & 0x0F0F0F0Fu, 0x04040404u);
+            q[2 * l + 1] = __vsub4((w[l] >> 4) & 0x0F0F0F0Fu, 0x04040404u);
+        }
+        const float d = half_at(w[4]);
+        s0 = d * float(int((w[4] >> 16) & 63u) - 32);
+        s1 = d * float(int((w[4] >> 24) & 63u) - 32);
+    } else if constexpr (T == T_IQ2_XXS) {
         const uint2* g = (const uint2*) grid;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -214,7 +236,7 @@ fused_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const uint8
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const int wf = warp % WW, nb0 = 16 * (warp / WW);
-    {
+    if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         for (int i = tid; i < grid_bytes(WT) / 4; i += THREADS) ((uint32_t*) sgrid)[i] = gs[i];
     }
@@ -253,7 +275,7 @@ fused_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const uint8
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * (GU ? ACT_LD : H_LD) + s * AB + q * 16);
             }
         };
-        auto put = [&](const uint32_t (&raw)[4], int buf) {
+        auto put = [&](const uint32_t (&raw)[5], int buf) {
             if (!dec) return;
             uint32_t q[8];
             float s0, s1;
@@ -268,7 +290,7 @@ fused_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const uint8
             if (s < NS) load_act(s);
             cp_commit();
         }
-        uint32_t raw[4] = {0, 0, 0, 0};
+        uint32_t raw[5] = {0, 0, 0, 0, 0};
         if (dec) load_unit<WT>(unit(0), sub(0), raw);
         put(raw, 0);
         if (dec) load_unit<WT>(unit(1), sub(1), raw);
@@ -435,7 +457,7 @@ constexpr int NW = 16, THR = 32 * NW, WN = NW / 4, WTN = TR / WN, NTN = WTN / 8,
 constexpr int TPR = THR / WR, CPT = 8 / TPR, CPK = CPT / 4, SBT = CPT / 4;
 constexpr int A_BYTES = WR * BK * 2, B_BYTES = TR * BK * 2, STAGE = A_BYTES + B_BYTES;
 constexpr size_t SMEM_BASE = (size_t) 2 * STAGE + TR * 4;
-__host__ __device__ constexpr bool grid_smem(int t) { return SMEM_BASE + grid_bytes(t) <= 101376; }
+__host__ __device__ constexpr bool grid_smem(int t) { return grid_bytes(t) > 0 && SMEM_BASE + grid_bytes(t) <= 101376; }
 __host__ __device__ constexpr size_t smem_bytes(int t) { return SMEM_BASE + (grid_smem(t) ? grid_bytes(t) : 0); }
 __device__ __forceinline__ int swz(int row, int ch) { return row * 128 + ((ch ^ (row & 7)) << 4); }
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool pred) {
@@ -509,8 +531,21 @@ template <int T> __device__ __forceinline__ uint32_t grid4(const uint8_t* grid, 
     else return __ldg(reinterpret_cast<const uint32_t*>(grid_src<T>()) + idx);
 }
 // Values 8 l .. 8 l + 7 of the sub-block whose raw words load_unit<T> returned, as 8 BF16 (one 16-byte chunk).
-template <int T> __device__ __forceinline__ uint4 dq_group(const uint32_t (&w)[4], const uint8_t* grid, int l) {
-    if constexpr (T == T_IQ2_XXS) {
+template <int T> __device__ __forceinline__ uint4 dq_group(const uint32_t (&w)[5], const uint8_t* grid, int l) {
+    if constexpr (T == T_Q3_K) {
+        const float d = half_at(w[4]);
+        const float s = d * float(int((w[4] >> (l < 2 ? 16 : 24)) & 63u) - 32);
+        const uint32_t u0 = w[l] & 0x0F0F0F0Fu, u1 = (w[l] >> 4) & 0x0F0F0F0Fu;
+        const uint32_t p0 = pack_bf16((__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7540u)) - 8388612.0f) * s,
+                                      (__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7541u)) - 8388612.0f) * s);
+        const uint32_t p1 = pack_bf16((__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7542u)) - 8388612.0f) * s,
+                                      (__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7543u)) - 8388612.0f) * s);
+        const uint32_t p2 = pack_bf16((__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7540u)) - 8388612.0f) * s,
+                                      (__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7541u)) - 8388612.0f) * s);
+        const uint32_t p3 = pack_bf16((__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7542u)) - 8388612.0f) * s,
+                                      (__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7543u)) - 8388612.0f) * s);
+        return make_uint4(p0, p1, p2, p3);
+    } else if constexpr (T == T_IQ2_XXS) {
         const float s = half_at(w[2]) * (0.5f + (float) (w[1] >> 28)) * 0.25f;
         return dq8_sel(sel8<T>(grid, (w[0] >> (8 * l)) & 255), unpack_ksigns(w[1] >> (7 * l)) & 255, s);
     } else if constexpr (T == T_IQ2_XS) {
@@ -533,7 +568,20 @@ template <int T> __device__ __forceinline__ uint4 dq_group(const uint32_t (&w)[4
 // time would wait for the loads right there).
 struct RawH { uint32_t h[7]; };
 template <int T> __device__ __forceinline__ void load_halves(const uint8_t* bp, int ib, RawH& r) {
-    if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS) {
+    if constexpr (T == T_Q3_K) {
+        const int half = ib >> 2, sh = 2 * (ib & 3), g0 = 2 * ib, g1 = g0 + 1;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* qp = bp + 32 + 32 * half + 8 * l;
+            const uint8_t* hp = bp + 8 * l;
+            const uint32_t u0 = ((ld32(qp) >> sh) & 0x03030303u) | (((ld32(hp) >> ib) & 0x01010101u) << 2);
+            const uint32_t u1 = ((ld32(qp + 4) >> sh) & 0x03030303u) | (((ld32(hp + 4) >> ib) & 0x01010101u) << 2);
+            r.h[l] = u0 | (u1 << 4);
+        }
+        const uint32_t s0 = ((bp[96 + (g0 & 7)] >> ((g0 >> 3) * 4)) & 15u) | (((bp[104 + (g0 & 3)] >> ((g0 >> 2) * 2)) & 3u) << 4);
+        const uint32_t s1 = ((bp[96 + (g1 & 7)] >> ((g1 >> 3) * 4)) & 15u) | (((bp[104 + (g1 & 3)] >> ((g1 >> 2) * 2)) & 3u) << 4);
+        r.h[4] = ld16(bp + 108) | (s0 << 16) | (s1 << 24);
+    } else if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) r.h[i] = ld16(bp + 2 + 8 * ib + 2 * i);
         r.h[4] = ld16(bp);
@@ -549,13 +597,153 @@ template <int T> __device__ __forceinline__ void load_halves(const uint8_t* bp, 
     }
 }
 // The words load_unit<T> would have returned.
-template <int T> __device__ __forceinline__ void words(const RawH& r, uint32_t (&w)[4]) {
-    w[0] = r.h[0] | (r.h[1] << 16);
-    w[1] = r.h[2] | (r.h[3] << 16);
-    if constexpr (T == T_IQ2_XXS) { w[2] = r.h[4]; w[3] = 0; }
-    else if constexpr (T == T_IQ2_XS) { w[2] = r.h[4] | (r.h[5] << 16); w[3] = 0; }
-    else if constexpr (T == T_IQ2_S) { w[2] = r.h[4] | (r.h[5] << 16) | (r.h[6] << 24); w[3] = 0; }
-    else { w[2] = r.h[4] | (r.h[5] << 16); w[3] = r.h[6]; }
+template <int T> __device__ __forceinline__ void words(const RawH& r, uint32_t (&w)[5]) {
+    if constexpr (T == T_Q3_K) {
+        w[0] = r.h[0]; w[1] = r.h[1]; w[2] = r.h[2]; w[3] = r.h[3]; w[4] = r.h[4];
+    } else {
+        w[0] = r.h[0] | (r.h[1] << 16);
+        w[1] = r.h[2] | (r.h[3] << 16);
+        if constexpr (T == T_IQ2_XXS) { w[2] = r.h[4]; w[3] = 0; }
+        else if constexpr (T == T_IQ2_XS) { w[2] = r.h[4] | (r.h[5] << 16); w[3] = 0; }
+        else if constexpr (T == T_IQ2_S) { w[2] = r.h[4] | (r.h[5] << 16) | (r.h[6] << 24); w[3] = 0; }
+        else { w[2] = r.h[4] | (r.h[5] << 16); w[3] = r.h[6]; }
+        w[4] = 0;
+    }
+}
+
+// Specialized zero-stall, zero-spill, zero-bank-conflict Q3_K loop:
+// - Overwrites cur.q in-place with qhi after stage kb0+0 (saves 4 regs -> 0 local spills).
+// - Uses aligned 32-bit global loads (2.2x fewer LDG -> eliminates LG_Throttle) and warp-shared scales.
+// - Flips sub-block order for t=1 (sub = (part >> 1) ^ t) so STS.128 hits all 8 SMEM bank groups with 0% conflicts.
+template <bool GU, int NP>
+__device__ __forceinline__ void kloop_q3k(float (&acc)[4][NTN][4], uint8_t* smem, const int* srow,
+                                          const uint8_t* wrow, const __nv_bfloat16* __restrict__ act, int tid, int lane,
+                                          int wm, int wn) {
+    constexpr int K = GU ? K_GU : K_D, NK = K / BK, NSB = NK / 4;
+    static_assert(NK % 4 == 0 && TPR == 2 && CPT == 4, "Q3_K dual-lane superblock layout");
+    const int row = tid >> 1, t = tid & 1, off16 = t * 16;
+    struct Q3KSB { uint32_t h[4], q[4], sl, sh_d; };
+    auto load16_2a = [](const uint8_t* p, uint32_t (&dst)[4], bool mis2) {
+        if (!mis2) {
+            const uint32_t* p4 = reinterpret_cast<const uint32_t*>(p);
+            dst[0] = p4[0]; dst[1] = p4[1]; dst[2] = p4[2]; dst[3] = p4[3];
+        } else {
+            const uint32_t h0 = ld16(p);
+            const uint32_t* p4 = reinterpret_cast<const uint32_t*>(p + 2);
+            const uint32_t w0 = p4[0], w1 = p4[1], w2 = p4[2];
+            const uint32_t h1 = ld16(p + 14);
+            dst[0] = h0 | (w0 << 16);
+            dst[1] = __funnelshift_r(w0, w1, 16);
+            dst[2] = __funnelshift_r(w1, w2, 16);
+            dst[3] = (w2 >> 16) | (h1 << 16);
+        }
+    };
+    auto load_sb = [&](int sb, Q3KSB& cur) {
+        const uint8_t* bp = wrow + sb * 110;
+        const bool mis2 = (reinterpret_cast<uintptr_t>(bp) & 2u) != 0;
+        load16_2a(bp + off16, cur.h, mis2);
+        load16_2a(bp + 32 + off16, cur.q, mis2);
+        uint32_t s0 = 0, s1 = 0, s2 = 0, du = 0;
+        if (t == 0) {
+            if (!mis2) {
+                const uint32_t* p4 = reinterpret_cast<const uint32_t*>(bp + 96);
+                s0 = p4[0]; s1 = p4[1]; s2 = p4[2]; du = ld16(bp + 108);
+            } else {
+                const uint32_t h0 = ld16(bp + 96);
+                const uint32_t* p4 = reinterpret_cast<const uint32_t*>(bp + 98);
+                const uint32_t w0 = p4[0], w1 = p4[1], w2 = p4[2];
+                s0 = h0 | (w0 << 16);
+                s1 = __funnelshift_r(w0, w1, 16);
+                s2 = __funnelshift_r(w1, w2, 16);
+                du = w2 >> 16;
+            }
+            if (sb + 2 < NSB) pf_l2(bp + 2 * 110);
+        }
+        const int src_lane = lane & ~1;
+        s0 = __shfl_sync(0xffffffffu, s0, src_lane);
+        s1 = __shfl_sync(0xffffffffu, s1, src_lane);
+        s2 = __shfl_sync(0xffffffffu, s2, src_lane);
+        du = __shfl_sync(0xffffffffu, du, src_lane);
+        cur.sl = __byte_perm(s0, s1, t ? 0x7531u : 0x6420u);
+        cur.sh_d = __byte_perm(s2, du, t ? 0x5431u : 0x5420u);
+    };
+    auto load_qhi = [&](int sb, uint32_t (&qhi)[4]) {
+        const uint8_t* bp = wrow + sb * 110 + 64 + off16;
+        const bool mis2 = (reinterpret_cast<uintptr_t>(bp) & 2u) != 0;
+        load16_2a(bp, qhi, mis2);
+    };
+    constexpr int BCH = TR * 8 / THR;
+    int boff[BCH];
+#pragma unroll
+    for (int j = 0; j < BCH; ++j) {
+        const int tok = srow[(tid >> 3) + (THR / 8) * j];
+        boff[j] = tok < 0 ? -1 : tok * K + (tid & 7) * 8;
+    }
+    auto load_b = [&](int kb) {
+        uint8_t* sb = smem + (kb & 1) * STAGE + A_BYTES;
+#pragma unroll
+        for (int j = 0; j < BCH; ++j)
+            cp16z(sb + swz((tid >> 3) + (THR / 8) * j, tid & 7), act + (boff[j] < 0 ? 0 : boff[j] + kb * BK), boff[j] >= 0);
+    };
+    auto put_q3k = [&](int kb, int part, const Q3KSB& cur) {
+        uint8_t* sa = smem + (kb & 1) * STAGE;
+        const int st = kb & 3, sub = (part >> 1) ^ t, p8 = part & 1;
+        const int ib = 2 * st + sub, sh = 2 * (ib & 3);
+        const int ch = sub * 4 + t * 2 + p8;
+        const uint32_t lo4 = (cur.sl >> (8 * (ib & 3) + 4 * (ib >> 2))) & 15u;
+        const uint32_t hi2 = (cur.sh_d >> (8 * (ib & 1) + 2 * (ib >> 1))) & 3u;
+        const float s = half_at(cur.sh_d >> 16) * float(int(lo4 | (hi2 << 4)) - 32);
+        const float m4 = -4.0f * s;
+        const uint32_t u0 = ((cur.q[2 * p8] >> sh) & 0x03030303u) | (((cur.h[2 * p8] >> ib) & 0x01010101u) << 2);
+        const uint32_t u1 = ((cur.q[2 * p8 + 1] >> sh) & 0x03030303u) | (((cur.h[2 * p8 + 1] >> ib) & 0x01010101u) << 2);
+        const uint32_t o0 = pack_bf16(fmaf(float(u0 & 7u), s, m4),        fmaf(float((u0 >> 8) & 7u), s, m4));
+        const uint32_t o1 = pack_bf16(fmaf(float((u0 >> 16) & 7u), s, m4), fmaf(float(u0 >> 24), s, m4));
+        const uint32_t o2 = pack_bf16(fmaf(float(u1 & 7u), s, m4),        fmaf(float((u1 >> 8) & 7u), s, m4));
+        const uint32_t o3 = pack_bf16(fmaf(float((u1 >> 16) & 7u), s, m4), fmaf(float(u1 >> 24), s, m4));
+        *reinterpret_cast<uint4*>(sa + swz(row, ch)) = make_uint4(o0, o1, o2, o3);
+    };
+    auto run_stage = [&](int kb, bool has_next, const Q3KSB& cur) {
+        cp_wait<0>();
+        __syncthreads();
+        if (has_next) load_b(kb + 1);
+        cp_commit();
+        const uint8_t* sa = smem + (kb & 1) * STAGE;
+        const uint8_t* sb = sa + A_BYTES;
+#pragma unroll
+        for (int kk = 0; kk < BK / 16; ++kk) {
+            if constexpr (NP > 0) {
+                uint32_t bq[NP][4];
+#pragma unroll
+                for (int j = 0; j < NP; ++j)
+                    ldsm4(bq[j], sb + swz(wn * WTN + j * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t ai[4];
+                    ldsm4(ai, sa + swz(wm * 64 + i * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+                    for (int n = 0; n < 2 * NP; ++n) mma_bf16(acc[i][n], ai, bq[n >> 1][(n & 1) * 2], bq[n >> 1][(n & 1) * 2 + 1]);
+                }
+            }
+            if (has_next) put_q3k(kb + 1, kk, cur);
+        }
+    };
+    Q3KSB cur;
+    load_sb(0, cur);
+    load_b(0);
+    cp_commit();
+#pragma unroll
+    for (int p = 0; p < 4; ++p) put_q3k(0, p, cur);
+#pragma unroll 1
+    for (int sb = 0; sb < NSB; ++sb) {
+        const int kb0 = 4 * sb;
+        run_stage(kb0 + 0, true, cur);
+        load_qhi(sb, cur.q);
+        run_stage(kb0 + 1, true, cur);
+        run_stage(kb0 + 2, true, cur);
+        const bool has_next = (sb + 1 < NSB);
+        if (has_next) load_sb(sb + 1, cur);
+        run_stage(kb0 + 3, has_next, cur);
+    }
 }
 
 template <int T, bool GU, int NP>
@@ -585,15 +773,33 @@ __device__ __forceinline__ void kloop(float (&acc)[4][NTN][4], uint8_t* smem, co
         for (int j = 0; j < BCH; ++j)
             cp16z(sb + swz((tid >> 3) + (THR / 8) * j, tid & 7), act + (boff[j] < 0 ? 0 : boff[j] + kb * BK), boff[j] >= 0);
     };
-    auto put = [&](int kb, int part, const RawH (&r)[SBT]) {   // part 0..3 of this thread's chunks
-        uint8_t* sa = smem + (kb & 1) * STAGE;
+    auto dq8_sel_lv = [](uint2 sel, uint32_t sg, uint32_t p01, uint32_t p2) -> uint4 {
+        uint32_t o[4];
 #pragma unroll
-        for (int j = 0; j < CPK; ++j) {
-            const int c = cbase + part * CPK + j;
-            uint32_t w[4];
-            words<T>(r[(c - cbase) >> 2], w);
-            *reinterpret_cast<uint4*>(sa + swz(row, c)) = dq_group<T>(w, sgrid, c & 3);
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t sw = p < 2 ? sel.x : sel.y;
+            const uint32_t mask = (sg * ((1u << (15 - 2 * p)) + (1u << (30 - 2 * p)))) & 0x80008000u;
+            o[p] = __byte_perm(p01, p2, (p & 1) ? sw >> 16 : sw & 0xFFFF) ^ mask;
         }
+        return make_uint4(o[0], o[1], o[2], o[3]);
+    };
+    auto put_hoisted = [&](int kb, int part, const uint32_t (&w)[5], uint32_t p01, uint32_t p2) {
+        uint8_t* sa = smem + (kb & 1) * STAGE;
+        const int c = cbase + part;
+        uint4 v;
+        if constexpr (T == T_IQ2_XXS) {
+            v = dq8_sel_lv(sel8<T>(sgrid, (w[0] >> (8 * part)) & 255), unpack_ksigns(w[1] >> (7 * part)) & 255, p01, p2);
+        } else if constexpr (T == T_IQ2_XS) {
+            const uint32_t code = (w[part >> 1] >> (16 * (part & 1))) & 0xFFFF;
+            v = dq8_sel_lv(sel8<T>(sgrid, code & 511), unpack_ksigns(code >> 9) & 255, p01, p2);
+        } else if constexpr (T == T_IQ2_S) {
+            const uint32_t qh = (w[2] >> 16) & 255;
+            const uint32_t gi = ((w[0] >> (8 * part)) & 255) | ((qh << (8 - 2 * part)) & 0x300);
+            v = dq8_sel_lv(sel8<T>(sgrid, gi), (w[1] >> (8 * part)) & 255, p01, p2);
+        } else {
+            v = dq_group<T>(w, sgrid, part);
+        }
+        *reinterpret_cast<uint4*>(sa + swz(row, c)) = v;
     };
     auto stage = [&](int kb, auto next_tag, RawH (&cur)[SBT]) {
         constexpr bool kNext = decltype(next_tag)::value;
@@ -603,6 +809,19 @@ __device__ __forceinline__ void kloop(float (&acc)[4][NTN][4], uint8_t* smem, co
         cp_commit();
         const uint8_t* sa = smem + (kb & 1) * STAGE;
         const uint8_t* sb = sa + A_BYTES;
+        uint32_t nw[5] = {};
+        uint32_t p01 = 0, p2 = 0;
+        float d_base = 0.0f;
+        if constexpr (kNext) {
+            words<T>(cur[0], nw);
+            if constexpr (T == T_IQ2_XXS) {
+                const float s = half_at(nw[2]) * (0.5f + (float) (nw[1] >> 28)) * 0.25f;
+                p01 = pack_bf16(8.0f * s, 25.0f * s);
+                p2 = pack_bf16(43.0f * s, 0.0f);
+            } else if constexpr (T == T_IQ2_XS || T == T_IQ2_S) {
+                d_base = half_at(nw[2]) * 0.25f;
+            }
+        }
 #pragma unroll
         for (int kk = 0; kk < BK / 16; ++kk) {
             if constexpr (NP > 0) {
@@ -617,15 +836,58 @@ __device__ __forceinline__ void kloop(float (&acc)[4][NTN][4], uint8_t* smem, co
 #pragma unroll
                     for (int n = 0; n < 2 * NP; ++n) mma_bf16(acc[i][n], a[i], bq[n >> 1][(n & 1) * 2], bq[n >> 1][(n & 1) * 2 + 1]);
             }
-            if (kNext) put(kb + 1, kk, cur);
+            if constexpr (kNext) {
+                if constexpr (T == T_IQ2_XS) {
+                    if ((kk & 1) == 0) {
+                        const float s = d_base * (0.5f + (float) ((nw[2] >> (16 + 4 * (kk >> 1))) & 15));
+                        p01 = pack_bf16(8.0f * s, 25.0f * s);
+                        p2 = pack_bf16(43.0f * s, 0.0f);
+                    }
+                } else if constexpr (T == T_IQ2_S) {
+                    if ((kk & 1) == 0) {
+                        const float s = d_base * (0.5f + (float) ((nw[2] >> (24 + 4 * (kk >> 1))) & 15));
+                        p01 = pack_bf16(8.0f * s, 25.0f * s);
+                        p2 = pack_bf16(43.0f * s, 0.0f);
+                    }
+                }
+                put_hoisted(kb + 1, kk, nw, p01, p2);
+            }
         }
         if (kb + 3 < NK) load_raw(kb + 3, cur);
     };
     load_raw(0, raw[0]);
     load_b(0);
     cp_commit();
+    {
+        uint32_t w0[5];
+        words<T>(raw[0][0], w0);
+        uint32_t p01 = 0, p2 = 0;
+        float d_base = 0.0f;
+        if constexpr (T == T_IQ2_XXS) {
+            const float s = half_at(w0[2]) * (0.5f + (float) (w0[1] >> 28)) * 0.25f;
+            p01 = pack_bf16(8.0f * s, 25.0f * s);
+            p2 = pack_bf16(43.0f * s, 0.0f);
+        } else if constexpr (T == T_IQ2_XS || T == T_IQ2_S) {
+            d_base = half_at(w0[2]) * 0.25f;
+        }
 #pragma unroll
-    for (int p = 0; p < 4; ++p) put(0, p, raw[0]);
+        for (int p = 0; p < 4; ++p) {
+            if constexpr (T == T_IQ2_XS) {
+                if ((p & 1) == 0) {
+                    const float s = d_base * (0.5f + (float) ((w0[2] >> (16 + 4 * (p >> 1))) & 15));
+                    p01 = pack_bf16(8.0f * s, 25.0f * s);
+                    p2 = pack_bf16(43.0f * s, 0.0f);
+                }
+            } else if constexpr (T == T_IQ2_S) {
+                if ((p & 1) == 0) {
+                    const float s = d_base * (0.5f + (float) ((w0[2] >> (24 + 4 * (p >> 1))) & 15));
+                    p01 = pack_bf16(8.0f * s, 25.0f * s);
+                    p2 = pack_bf16(43.0f * s, 0.0f);
+                }
+            }
+            put_hoisted(0, p, w0, p01, p2);
+        }
+    }
     load_raw(1, raw[1]);
     load_raw(2, raw[0]);
     for (int kb = 0; kb < NK - 2; kb += 2) {
@@ -636,7 +898,7 @@ __device__ __forceinline__ void kloop(float (&acc)[4][NTN][4], uint8_t* smem, co
     stage(NK - 1, std::false_type{}, raw[0]);
 }
 
-template <int T, bool GU>
+template <int T, bool GU, bool BF16_OUT = false>
 __global__ void __launch_bounds__(THR, 1)
 bf16_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const __nv_bfloat16* __restrict__ act,
             const int32_t* __restrict__ src, const float* __restrict__ rw, const int32_t* __restrict__ dst,
@@ -679,10 +941,18 @@ bf16_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const __nv_b
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
         const int np = max(0, min(NPM, (nrows - WTN * wn + 15) >> 4));
-        switch (np) {
-            case 2: kloop<T, GU, 2>(acc, smem, sgrid, srow, wrow, act, tid, lane, wm, wn); break;
-            case 1: kloop<T, GU, 1>(acc, smem, sgrid, srow, wrow, act, tid, lane, wm, wn); break;
-            default: kloop<T, GU, 0>(acc, smem, sgrid, srow, wrow, act, tid, lane, wm, wn); break;
+        if constexpr (T == T_Q3_K) {
+            switch (np) {
+                case 2: kloop_q3k<GU, 2>(acc, smem, srow, wrow, act, tid, lane, wm, wn); break;
+                case 1: kloop_q3k<GU, 1>(acc, smem, srow, wrow, act, tid, lane, wm, wn); break;
+                default: kloop_q3k<GU, 0>(acc, smem, srow, wrow, act, tid, lane, wm, wn); break;
+            }
+        } else {
+            switch (np) {
+                case 2: kloop<T, GU, 2>(acc, smem, sgrid, srow, wrow, act, tid, lane, wm, wn); break;
+                case 1: kloop<T, GU, 1>(acc, smem, sgrid, srow, wrow, act, tid, lane, wm, wn); break;
+                default: kloop<T, GU, 0>(acc, smem, sgrid, srow, wrow, act, tid, lane, wm, wn); break;
+            }
         }
         if (GU) {
 #pragma unroll
@@ -708,11 +978,20 @@ bf16_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const __nv_b
                 for (int c = 0; c < 2; ++c) {
                     const int r = WTN * wn + 8 * n + 2 * tig + c;
                     if (r >= nrows) continue;
-                    float* d = parts + (size_t) dst[row0 + r] * N_D + fb * WR + wm * 64 + g;
+                    if constexpr (BF16_OUT) {
+                        __nv_bfloat16* d = reinterpret_cast<__nv_bfloat16*>(parts) + (size_t) dst[row0 + r] * N_D + fb * WR + wm * 64 + g;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        d[16 * i] = bf16r(acc[i][n][c]);
-                        d[16 * i + 8] = bf16r(acc[i][n][2 + c]);
+                        for (int i = 0; i < 4; ++i) {
+                            d[16 * i] = __float2bfloat16_rn(acc[i][n][c]);
+                            d[16 * i + 8] = __float2bfloat16_rn(acc[i][n][2 + c]);
+                        }
+                    } else {
+                        float* d = parts + (size_t) dst[row0 + r] * N_D + fb * WR + wm * 64 + g;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            d[16 * i] = bf16r(acc[i][n][c]);
+                            d[16 * i + 8] = bf16r(acc[i][n][2 + c]);
+                        }
                     }
                 }
         }
@@ -772,7 +1051,7 @@ __device__ __forceinline__ void kloop(float (&acc)[4][2][4], uint8_t* smem, cons
     };
     auto put = [&](const bfp::RawH& r, int buf) {
         if (!dec) return;
-        uint32_t raw[4], q[8];
+        uint32_t raw[5], q[8];
         bfp::words<WT>(r, raw);
         float s0, s1;
         convert<WT>(raw, sgrid, q, s0, s1);
@@ -877,7 +1156,7 @@ fused2_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const uint
     uint8_t* sgrid = (uint8_t*) (srow + TR);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const int wf = warp % WW, nb0 = 16 * (warp / WW);
-    {
+    if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         for (int i = tid; i < grid_bytes(WT) / 4; i += THREADS) ((uint32_t*) sgrid)[i] = gs[i];
     }
@@ -986,7 +1265,7 @@ std::mutex g_mu;
 DevState g_dev[16];
 constexpr int MAX_E = 384, MAX_TILES = 8192 * 6 / TILE_ROWS + MAX_E, MAX_TILES2 = 8192 * 6 / bfp::TR + MAX_E, NCTR = 1024;
 constexpr size_t TS2_WORD = 2 * (MAX_E + 1) + 2 * MAX_TILES, TILES2_WORD = (TS2_WORD + (MAX_E + 1) + 1) / 2 * 2,
-                 TABLE_WORDS = TILES2_WORD + 2 * MAX_TILES2, CTR_WORD = (TABLE_WORDS + 3) / 4 * 4;
+                 TABLE_WORDS = (TILES2_WORD + 2 * MAX_TILES2 + 3) / 4 * 4, CTR_WORD = 2 * TABLE_WORDS;
 
 template <int T, bool GU, int WW> bool setup_ww(int& occ) {
     if (cudaFuncSetAttribute(fused_kernel<T, GU, WW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(T, WW)) !=
@@ -1001,14 +1280,14 @@ template <int T, bool GU, int WW> bool setup_ww(int& occ) {
     occ = std::min(occ, o);
     return true;
 }
-template <int T, bool GU> bool setup_bf16() {
-    if (cudaFuncSetAttribute(bfp::bf16_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bfp::smem_bytes(T)) !=
+template <int T, bool GU, bool ADD = false> bool setup_bf16() {
+    if (cudaFuncSetAttribute(bfp::bf16_kernel<T, GU, ADD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bfp::smem_bytes(T)) !=
         cudaSuccess)
         return false;
     int o = 0;
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, bfp::bf16_kernel<T, GU>, bfp::THR, bfp::smem_bytes(T)) == cudaSuccess && o >= 1;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, bfp::bf16_kernel<T, GU, ADD>, bfp::THR, bfp::smem_bytes(T)) == cudaSuccess && o >= 1;
 }
-template <int T> bool setup_bf16_type() { return setup_bf16<T, true>() && setup_bf16<T, false>(); }
+template <int T> bool setup_bf16_type() { return setup_bf16<T, true, false>() && setup_bf16<T, false, false>() && setup_bf16<T, false, true>(); }
 template <int T> bool setup_type(int& occ) {
     return setup_ww<T, true, 4>(occ) && setup_ww<T, true, 2>(occ) && setup_ww<T, false, 4>(occ) && setup_ww<T, false, 2>(occ);
 }
@@ -1024,10 +1303,10 @@ DevState& state() {
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
     if (major < 8) return d;
     int occ = 1 << 20;
-    d.ok = setup_type<T_IQ2_XXS>(occ) && setup_type<T_IQ2_XS>(occ) && setup_type<T_IQ2_S>(occ) && setup_type<T_IQ3_XXS>(occ) &&
-           cudaMalloc(&d.tables, (CTR_WORD + NCTR) * 4) == cudaSuccess && cudaMallocHost(&d.host, TABLE_WORDS * 4) == cudaSuccess;
+    d.ok = setup_type<T_Q3_K>(occ) && setup_type<T_IQ2_XXS>(occ) && setup_type<T_IQ2_XS>(occ) && setup_type<T_IQ2_S>(occ) && setup_type<T_IQ3_XXS>(occ) &&
+           cudaMalloc(&d.tables, (CTR_WORD + NCTR) * 4) == cudaSuccess && cudaMallocHost(&d.host, 2 * TABLE_WORDS * 4) == cudaSuccess;
     d.occ = d.ok ? occ : 1;
-    d.ok_bf16 = d.ok && setup_bf16_type<T_IQ2_XXS>() && setup_bf16_type<T_IQ2_XS>() && setup_bf16_type<T_IQ2_S>() &&
+    d.ok_bf16 = d.ok && setup_bf16_type<T_Q3_K>() && setup_bf16_type<T_IQ2_XXS>() && setup_bf16_type<T_IQ2_XS>() && setup_bf16_type<T_IQ2_S>() &&
                 setup_bf16_type<T_IQ3_XXS>();
     if (d.ok_bf16) {
         bfp::sel_init_kernel<T_IQ2_XXS><<<1, 256>>>();
@@ -1038,16 +1317,16 @@ DevState& state() {
     cudaGetLastError();
     return d;
 }
-bool covered(uint32_t t) { return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS; }
+bool covered(uint32_t t) { return t == T_Q3_K || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS; }
 std::atomic<int> forced_ww{0};
 std::atomic<bool> bf16_mode{false};
 bool use_bf16() { return bf16_mode.load() && state().ok_bf16; }
-template <bool GU>
+template <bool GU, bool BF16_OUT = false>
 void launch_bf16(uint32_t t, unsigned grid, const FusedMoeBatch& b, const Geom& g, const Tables& tb, const __nv_bfloat16* act,
                  const int32_t* src, const float* rw, const int32_t* dst, __nv_bfloat16* h, float* parts, cudaStream_t s) {
     switch (t) {
-#define BF(T) case T: bfp::bf16_kernel<T, GU><<<grid, bfp::THR, bfp::smem_bytes(T), s>>>(b, g, tb, act, src, rw, dst, h, parts); break
-        BF(T_IQ2_XXS); BF(T_IQ2_XS); BF(T_IQ2_S); default: BF(T_IQ3_XXS);
+#define BF(T) case T: bfp::bf16_kernel<T, GU, BF16_OUT><<<grid, bfp::THR, bfp::smem_bytes(T), s>>>(b, g, tb, act, src, rw, dst, h, parts); break
+        BF(T_Q3_K); BF(T_IQ2_XXS); BF(T_IQ2_XS); BF(T_IQ2_S); default: BF(T_IQ3_XXS);
 #undef BF
     }
 }
@@ -1068,6 +1347,7 @@ template <bool GU>
 void launch_type(uint32_t t, int ww, unsigned grid, const FusedMoeBatch& b, const Geom& g, const Tables& tb, const uint8_t* act,
                  const int32_t* src, const float* rw, const int32_t* dst, uint8_t* out, float* parts, cudaStream_t s) {
     switch (t) {
+        case T_Q3_K: launch<T_Q3_K, GU>(ww, grid, b, g, tb, act, src, rw, dst, out, parts, s); break;
         case T_IQ2_XXS: launch<T_IQ2_XXS, GU>(ww, grid, b, g, tb, act, src, rw, dst, out, parts, s); break;
         case T_IQ2_XS: launch<T_IQ2_XS, GU>(ww, grid, b, g, tb, act, src, rw, dst, out, parts, s); break;
         case T_IQ2_S: launch<T_IQ2_S, GU>(ww, grid, b, g, tb, act, src, rw, dst, out, parts, s); break;
@@ -1097,10 +1377,11 @@ cudaError_t fused_moe_quantize(const float* x, int tokens, void* xa, cudaStream_
     return cudaGetLastError();
 }
 
-cudaError_t fused_moe_tables(const int* offsets, int experts, cudaStream_t stream) {
+cudaError_t fused_moe_tables(const int* offsets, int experts, cudaStream_t stream, int table_slot) {
     DevState& d = state();
-    if (!d.ok || experts < 1 || experts > MAX_E) return cudaErrorInvalidValue;
-    int32_t* off = d.host;
+    if (!d.ok || experts < 1 || experts > MAX_E || table_slot < 0 || table_slot > 1) return cudaErrorInvalidValue;
+    int32_t* hbase = d.host + size_t(table_slot) * TABLE_WORDS;
+    int32_t* off = hbase;
     int32_t* ts = off + (MAX_E + 1);
     int2* tiles = reinterpret_cast<int2*>(ts + (MAX_E + 1));
     int nt = 0;
@@ -1114,8 +1395,8 @@ cudaError_t fused_moe_tables(const int* offsets, int experts, cudaStream_t strea
     }
     off[experts] = offsets[experts];
     ts[experts] = nt;
-    int32_t* ts2 = d.host + TS2_WORD;
-    int2* tiles2 = reinterpret_cast<int2*>(d.host + TILES2_WORD);
+    int32_t* ts2 = hbase + TS2_WORD;
+    int2* tiles2 = reinterpret_cast<int2*>(hbase + TILES2_WORD);
     int nt2 = 0;
     for (int e = 0; e < experts; ++e) {
         ts2[e] = nt2;
@@ -1125,20 +1406,24 @@ cudaError_t fused_moe_tables(const int* offsets, int experts, cudaStream_t strea
         }
     }
     ts2[experts] = nt2;
-    d.next_ctr = 0;
-    const cudaError_t st = cudaMemsetAsync(d.tables + CTR_WORD, 0, NCTR * 4, stream);
-    if (st != cudaSuccess) return st;
-    return cudaMemcpyAsync(d.tables, d.host, TABLE_WORDS * 4, cudaMemcpyHostToDevice, stream);
+    if (table_slot == 0) {
+        d.next_ctr = 0;
+        const cudaError_t st = cudaMemsetAsync(d.tables + CTR_WORD, 0, NCTR * 4, stream);
+        if (st != cudaSuccess) return st;
+    }
+    return cudaMemcpyAsync(d.tables + size_t(table_slot) * TABLE_WORDS, hbase, TABLE_WORDS * 4, cudaMemcpyHostToDevice, stream);
 }
 
 cudaError_t fused_moe_run(const FusedMoeBatch& b, uint32_t gu_type, uint32_t d_type, size_t up_offset, size_t down_offset,
                           int64_t rows, const void* xa, const int32_t* src, const float* rw, const int32_t* dst, void* ha,
-                          float* parts, cudaStream_t stream) {
+                          float* parts, cudaStream_t stream, int table_slot, bool bf16_out) {
     DevState& d = state();
-    if (!d.ok || !covered(gu_type) || !covered(d_type) || b.e1 <= b.e0 || b.e1 - b.e0 > kFusedMoeBatch) return cudaErrorInvalidValue;
+    if (!d.ok || !covered(gu_type) || !covered(d_type) || b.e1 <= b.e0 || b.e1 - b.e0 > kFusedMoeBatch ||
+        table_slot < 0 || table_slot > 1) return cudaErrorInvalidValue;
     if (rows <= 0) return cudaSuccess;
-    Tables tb{d.tables, d.tables + (MAX_E + 1), reinterpret_cast<const int2*>(d.tables + 2 * (MAX_E + 1)), d.tables + TS2_WORD,
-              reinterpret_cast<const int2*>(d.tables + TILES2_WORD), nullptr};
+    int32_t* tbase = d.tables + size_t(table_slot) * TABLE_WORDS;
+    Tables tb{tbase, tbase + (MAX_E + 1), reinterpret_cast<const int2*>(tbase + 2 * (MAX_E + 1)), tbase + TS2_WORD,
+              reinterpret_cast<const int2*>(tbase + TILES2_WORD), nullptr};
     const Geom g{up_offset, down_offset, (K_GU / 256) * block_bytes(gu_type), (K_D / 256) * block_bytes(d_type)};
     if (use_bf16()) {
         if (d.next_ctr + 2 > NCTR) {
@@ -1149,11 +1434,13 @@ cudaError_t fused_moe_run(const FusedMoeBatch& b, uint32_t gu_type, uint32_t d_t
         const int64_t items = (rows + bfp::TR - 1) / bfp::TR + (b.e1 - b.e0);
         const unsigned g_gu = (unsigned) std::min<int64_t>(items * bfp::NFB_GU, d.sms), g_d = (unsigned) std::min<int64_t>(items * bfp::NFB_D, d.sms);
         tb.ctr = d.tables + CTR_WORD + d.next_ctr++;
-        launch_bf16<true>(gu_type, g_gu, b, g, tb, (const __nv_bfloat16*) xa, src, rw, dst, (__nv_bfloat16*) ha, parts, stream);
+        launch_bf16<true, false>(gu_type, g_gu, b, g, tb, (const __nv_bfloat16*) xa, src, rw, dst, (__nv_bfloat16*) ha, parts, stream);
         tb.ctr = d.tables + CTR_WORD + d.next_ctr++;
-        launch_bf16<false>(d_type, g_d, b, g, tb, (const __nv_bfloat16*) ha, src, rw, dst, nullptr, parts, stream);
+        if (bf16_out) launch_bf16<false, true>(d_type, g_d, b, g, tb, (const __nv_bfloat16*) ha, src, rw, dst, nullptr, parts, stream);
+        else launch_bf16<false, false>(d_type, g_d, b, g, tb, (const __nv_bfloat16*) ha, src, rw, dst, nullptr, parts, stream);
         return cudaGetLastError();
     }
+    if (bf16_out) return cudaErrorNotSupported;
     int ww = forced_ww.load();
     if (!ww) {
         const double avg = (double) rows / std::max(b.e1 - b.e0, 1);

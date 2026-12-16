@@ -138,15 +138,18 @@ SpecPrefetch* Runtime::Impl::spec_state() {
     if (!spec) {
         spec = std::make_unique<SpecPrefetch>();
         auto env = [](const char* n, double d) { const char* v = std::getenv(n); return v ? std::atof(v) : d; };
-        spec->threshold = env("STRATA_DS41_SPEC_THRESHOLD", 0.5);
-        spec->rank = int(env("STRATA_DS41_SPEC_RANK", 2));
-        spec->per_layer = int(env("STRATA_DS41_SPEC_PER_LAYER", 3));
-        spec->nslots = int(env("STRATA_DS41_SPEC_SLOTS", 12));
+        spec->threshold = env("STRATA_DS41_SPEC_THRESHOLD", 0.15);
+        spec->rank = int(env("STRATA_DS41_SPEC_RANK", 3));
+        spec->per_layer = int(env("STRATA_DS41_SPEC_PER_LAYER", 2));
+        spec->nslots = int(env("STRATA_DS41_SPEC_SLOTS", 8));
         for (int l = 0; l < 40; ++l) spec->stride = std::max<uint64_t>(spec->stride, experts->format(l).bytes);
         spec->stride = (spec->stride + 255) / 256 * 256;
         size_t free = 0, total = 0;
         gpu_check(cudaMemGetInfo(&free, &total));
-        if (free < spec->nslots * spec->stride + (64ull << 20) || cudaMalloc(&spec->base, spec->nslots * spec->stride) != cudaSuccess) {
+        // Reserve >= 288 MiB free so decode segment graph captures (floor 256 MiB) are never starved.
+        const uint64_t guard_bytes = 288ull << 20;
+        while (spec->nslots > 2 && free < uint64_t(spec->nslots) * spec->stride + guard_bytes) --spec->nslots;
+        if (free < uint64_t(spec->nslots) * spec->stride + guard_bytes || cudaMalloc(&spec->base, uint64_t(spec->nslots) * spec->stride) != cudaSuccess) {
             cudaGetLastError(); spec->failed = true;
             std::fprintf(stderr, "spec-prefetch: buffer unavailable (free %zu MB)\n", free >> 20);
         } else {
@@ -155,27 +158,40 @@ SpecPrefetch* Runtime::Impl::spec_state() {
             gpu_check(cudaMallocHost(&spec->hids, 8 * 6 * 4));
             spec->key.assign(spec->nslots, -1); spec->age.assign(spec->nslots, 0); spec->used_valid.assign(spec->nslots, false);
             for (int i = 0; i < spec->nslots; ++i) { spec->copied.push_back(std::make_unique<Event>()); spec->used.push_back(std::make_unique<Event>()); }
-            std::fprintf(stderr, "spec-prefetch: %d slots x %llu bytes, rank<%d, <=%d per layer, threshold %.2f\n", spec->nslots,
-                         (unsigned long long)spec->stride, spec->rank, spec->per_layer, spec->threshold);
+            std::fprintf(stderr, "spec-prefetch: %d slots x %llu bytes, rank<%d, <=%d per layer, threshold %.2f (free %zu MB)\n", spec->nslots,
+                         (unsigned long long)spec->stride, spec->rank, spec->per_layer, spec->threshold, free >> 20);
         }
     }
     return spec->failed ? nullptr : spec.get();
 }
 void Runtime::Impl::spec_predict(int layer, int tokens, Workspace& w, const float* h, const float* attn_pre, const uint8_t* image) {
+    (void)w;
     SpecPrefetch* sp = spec_state();
     if (!sp || !sp->active() || tokens < 1 || tokens > 8) return;
+    if (sp->pred_layer != -1) {
+        gpu_check(cudaEventSynchronize(sp->ready.value));
+        sp->pred_layer = -1;
+    }
     const auto& g = model.geometry();
-    gpu_check(hc_pre_bf16_gpu(h, attn_pre, sp->dx, 5120, tokens, stream.value));
-    gpu_check(rms_bf16_gpu(sp->dx, static_cast<const float*>(tensor(layer, "ffn_norm").data), sp->dx, 5120, tokens, g.norm_eps, stream.value));
-    matmul(tensor(layer, "ffn_gate_inp"), sp->dx, sp->dlogits, tokens, w, 0, 0, 0, 0, false);
+    const cudaStream_t ps = sp->pred_stream.value;
+    gpu_check(cudaEventRecord(sp->input_ready.value, stream.value));
+    gpu_check(cudaStreamWaitEvent(ps, sp->input_ready.value, 0));
+    gpu_check(hc_pre_bf16_gpu(h, attn_pre, sp->dx, 5120, tokens, ps));
+    gpu_check(rms_bf16_gpu(sp->dx, static_cast<const float*>(tensor(layer, "ffn_norm").data), sp->dx, 5120, tokens, g.norm_eps, ps));
+    const auto& gate_inp = tensor(layer, "ffn_gate_inp");
+    if (tokens > 1 && options.target_verify_batch)
+        gpu_check(packed_verify_gpu(gate_inp.data, gate_inp.type, sp->dx, sp->dlogits, 384, 5120, tokens, 5120, 384, ps));
+    else
+        for (int t = 0; t < tokens; ++t)
+            gpu_check(packed_gemv_gpu(gate_inp.data, gate_inp.type, sp->dx + int64_t(t) * 5120, sp->dlogits + int64_t(t) * 384, 384, 5120, 1, ps));
     const auto& bias = weights->at("blk." + std::to_string(layer) + ".exp_probs_b.bias");
     const auto* text_bias = static_cast<const float*>(bias.data);
     const float* image_bias = text_bias;
     if (gsq_vision_bias) image_bias = static_cast<const float*>(gsq_vision_bias->base()) + layer * 384;
     else if (!model.gsq_rco_1017()) image_bias = static_cast<const float*>(weights->at("blk." + std::to_string(layer) + ".exp_probs_b_vl.bias").data);
-    gpu_check(route_parallel_gpu(sp->dlogits, text_bias, image_bias, image, sp->dids, sp->dweights, 384, 6, tokens, 1.5f, stream.value));
-    gpu_check(cudaMemcpyAsync(sp->hids, sp->dids, tokens * 6 * sizeof(int), cudaMemcpyDeviceToHost, stream.value));
-    gpu_check(cudaEventRecord(sp->ready.value, stream.value));
+    gpu_check(route_parallel_gpu(sp->dlogits, text_bias, image_bias, image, sp->dids, sp->dweights, 384, 6, tokens, 1.5f, ps));
+    gpu_check(cudaMemcpyAsync(sp->hids, sp->dids, tokens * 6 * sizeof(int), cudaMemcpyDeviceToHost, ps));
+    gpu_check(cudaEventRecord(sp->ready.value, ps));
     sp->pred_layer = layer; sp->pred_tokens = tokens; ++sp->predictions;
 }
 void Runtime::Impl::spec_issue(int layer, int tokens) {
@@ -184,32 +200,60 @@ void Runtime::Impl::spec_issue(int layer, int tokens) {
     sp->pred_layer = -1;
     gpu_check(cudaEventSynchronize(sp->ready.value));
     const int nt = std::min(tokens, sp->pred_tokens);
-    int taken = 0;
-    for (int k = 0; k < std::min(sp->rank, 6) && taken < sp->per_layer; ++k)
-        for (int t = 0; t < nt && taken < sp->per_layer; ++t) {
+    const int max_k = std::min(sp->rank, 6);
+    std::array<int, 384> score{};
+    std::vector<int> candidates;
+    candidates.reserve(48);
+    for (int k = 0; k < max_k; ++k)
+        for (int t = 0; t < nt; ++t) {
             const int e = sp->hids[t * 6 + k];
             if (e < 0 || e >= 384) continue;
-            const int key = layer * 384 + e;
-            if (experts->gpu_resident(layer, e) || (decode_raw_cache && decode_raw_cache->peek(key))) continue;
-            if (std::find(sp->key.begin(), sp->key.end(), key) != sp->key.end()) continue;
-            const uint8_t* source = experts->pinned_blob(layer, e);
-            if (!source) continue;
-            int slot = 0;
-            for (int i = 1; i < sp->nslots; ++i) if (sp->age[i] < sp->age[slot]) slot = i;
-            if (sp->used_valid[slot]) gpu_check(cudaStreamWaitEvent(sp->stream.value, sp->used[slot]->value, 0));
-            gpu_check(cudaMemcpyAsync(sp->base + uint64_t(slot) * sp->stride, source, experts->format(layer).bytes, cudaMemcpyHostToDevice,
-                                      sp->stream.value));
-            gpu_check(cudaEventRecord(sp->copied[slot]->value, sp->stream.value));
-            sp->key[slot] = key; sp->age[slot] = ++sp->clock; ++sp->issued; ++taken;
+            if (score[e] == 0) candidates.push_back(e);
+            score[e] += (6 - k);
         }
+    std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) { return score[a] > score[b]; });
+    int taken = 0;
+    for (int e : candidates) {
+        if (taken >= sp->per_layer) break;
+        const int key = layer * 384 + e;
+        if (experts->gpu_resident(layer, e) || (decode_raw_cache && decode_raw_cache->peek(key))) continue;
+        const auto existing = std::find(sp->key.begin(), sp->key.end(), key);
+        if (existing != sp->key.end()) {
+            sp->age[existing - sp->key.begin()] = ++sp->clock;
+            continue;
+        }
+        const uint8_t* source = experts->pinned_blob(layer, e);
+        if (!source) continue;
+        int slot = 0;
+        for (int i = 1; i < sp->nslots; ++i) if (sp->age[i] < sp->age[slot]) slot = i;
+        if (sp->used_valid[slot]) gpu_check(cudaStreamWaitEvent(sp->stream.value, sp->used[slot]->value, 0));
+        gpu_check(cudaMemcpyAsync(sp->base + uint64_t(slot) * sp->stride, source, experts->format(layer).bytes, cudaMemcpyHostToDevice,
+                                  sp->stream.value));
+        gpu_check(cudaEventRecord(sp->copied[slot]->value, sp->stream.value));
+        sp->key[slot] = key; sp->age[slot] = ++sp->clock; ++sp->issued; ++taken;
+    }
 }
-const uint8_t* Runtime::Impl::spec_find(int key) {
+const uint8_t* Runtime::Impl::spec_find(int key, int* inflight_slot) {
     SpecPrefetch* sp = spec.get();
     if (!sp || sp->failed) return nullptr;
     const auto at = std::find(sp->key.begin(), sp->key.end(), key);
     if (at == sp->key.end()) return nullptr;
     const int slot = int(at - sp->key.begin());
-    gpu_check(cudaStreamWaitEvent(stream.value, sp->copied[slot]->value, 0));
+    const cudaError_t q = cudaEventQuery(sp->copied[slot]->value);
+    if (q == cudaSuccess) {
+        if (inflight_slot) *inflight_slot = -1;
+        ++sp->ready_hits;
+    } else if (q == cudaErrorNotReady) {
+        if (inflight_slot) {
+            *inflight_slot = slot;
+            ++sp->inflight_hits;
+        } else {
+            gpu_check(cudaStreamWaitEvent(stream.value, sp->copied[slot]->value, 0));
+            ++sp->inflight_hits;
+        }
+    } else {
+        gpu_check(q);
+    }
     sp->age[slot] = ++sp->clock; sp->pending.push_back(slot); ++sp->hits;
     return sp->base + uint64_t(slot) * sp->stride;
 }
@@ -324,9 +368,16 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
         ~SharedFailureGuard(){if(active&&std::uncaught_exceptions()>exceptions)cudaStreamSynchronize(stream);}
     } shared_failure{stream.value};
     if(!routes_ready)route(layer,tokens,w,phase);
+    static const int tail_ws_env=[]{const char* v=std::getenv("STRATA_DS41_TAIL_WS");return (!v||!v[0])?1:std::atoi(v);}();
+    static const int tail_cpu_max_rows=[]{const char* v=std::getenv("STRATA_DS41_TAIL_CPU_MISSES");return (v&&v[0])?std::atoi(v):0;}();
+    static const double tail_cpu_frac=[]{const char* v=std::getenv("STRATA_DS41_TAIL_CPU_FRAC");return (v&&v[0])?std::atof(v):0.50;}();
+    const bool tail_ws=tail_ws_env>0&&phase==1&&tokens<=128&&options.arithmetic==Arithmetic::production&&
+        expert_grouped_enabled()&&expert_grouped_mma_enabled()&&expert_grouped_supported(f.gu_type,f.d_type)&&
+        options.expert_pipeline&&expert_pipeline&&!compact&&w.max_tokens>=tokens*6;
+    const bool tail_cpu_active=tail_ws&&tail_cpu_max_rows>0&&pool&&options.experts==ExpertMode::hybrid;
     const bool cpu_path=options.arithmetic==Arithmetic::production &&
         (options.experts==ExpertMode::cpu || (options.experts==ExpertMode::hybrid && !prefill && (cpu_misses||tokens<=kernels::cpu::MAXT)));
-    if(cpu_path && (cpu_misses||options.pcie_frac<1)){
+    if((cpu_path && (cpu_misses||options.pcie_frac<1)) || tail_cpu_active){
         const uint64_t bytes=int64_t(tokens)*5120*4;
         gpu_check(cudaMemcpyAsync(w.host_x,w.x,bytes,cudaMemcpyDeviceToHost,stream.value));
         stats.cpu_input_d2h_bytes+=bytes;
@@ -392,6 +443,9 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
     const bool short_possible=mixed_fast&&expert_mixed_short_enabled()&&phase==2&&tokens<=8&&
         options.target_verify_batch&&options.expert_direct_gemv&&expert_mixed_type(f.gu_type)&&
         expert_mixed_type(f.d_type)&&w.max_tokens>=tokens*6;
+    const bool grouped_possible=mixed_fast&&expert_mixed_short_enabled()&&phase==2&&tokens<=8&&
+        options.target_verify_batch&&options.expert_direct_gemv&&
+        expert_grouped_supported(f.gu_type,f.d_type)&&w.max_tokens>=tokens*6;
     if(!single&&!gpu_metadata){
         gpu_check(cudaMemcpyAsync(w.group_rows,w.host_group_rows,metadata_offset*sizeof(int),cudaMemcpyHostToDevice,stream.value));
         gpu_check(cudaMemcpyAsync(w.group_slots,w.host_group_slots,metadata_offset*sizeof(int),cudaMemcpyHostToDevice,stream.value));
@@ -400,19 +454,26 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
     plan_trace.reset();plan_trace.emplace(options.trace,"ds41.moe.plan.classify");
     std::vector<const Group*> cold,cpu;
     std::vector<std::pair<const Group*,const uint8_t*>> resident;
+    struct SpecInflight { const Group* group; const uint8_t* blob; int slot; };
+    std::vector<SpecInflight> spec_inflight;
+    size_t spec_hits_layer = 0;
     const bool cache_active=decode_raw_cache && phase==2 && tokens<=8 && !cpu_misses;
+    SpecPrefetch* active_spec = phase==2 ? spec_state() : nullptr;
     static FILE* trace_file=[]{const char* p=std::getenv("STRATA_DS41_ROUTE_TRACE");return p?std::fopen(p,"a"):nullptr;}();
     std::array<char,384> trace_class{};
     if(trace_file&&phase==2)for(const auto& g:groups)if(!g.rows.empty())
         trace_class[g.expert]=experts->gpu_resident(layer,g.expert)?'h':(cache_active&&decode_raw_cache->peek(layer*384+g.expert))?'r':'c';
     for(const auto& g:groups)if(!g.rows.empty()) {
+        int inflight_slot = -1;
         if(options.experts==ExpertMode::cpu)cpu.push_back(&g);
         else if(const auto* blob=experts->gpu(layer,g.expert,stream.value,stats,phase))resident.push_back({&g,blob});
         else if(const auto* cached=cache_active?decode_raw_cache->find(layer*384+g.expert):nullptr){
             resident.push_back({&g,cached});
             stats.raw_cache_hits+=g.rows.size();stats.demand_expert_tokens+=g.rows.size();++stats.cold_expert_groups;
-        }else if(const auto* speculated=phase==2&&spec?spec_find(layer*384+g.expert):nullptr){
-            resident.push_back({&g,speculated});
+        }else if(const auto* speculated=active_spec?spec_find(layer*384+g.expert,&inflight_slot):nullptr){
+            ++spec_hits_layer;
+            if(inflight_slot>=0)spec_inflight.push_back({&g,speculated,inflight_slot});
+            else resident.push_back({&g,speculated});
         }else if(cpu_path)cpu.push_back(&g);
         else cold.push_back(&g);
     }
@@ -429,18 +490,34 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
         stats.demand_expert_bytes+=take*f.bytes;stats.cold_expert_groups+=take;stats.demand_expert_groups+=take;
         cold.insert(cold.end(),cpu.begin(),cpu.begin()+take);cpu.erase(cpu.begin(),cpu.begin()+take);
     }
+    if(tail_cpu_active && !cold.empty()){
+        const size_t cap=static_cast<size_t>(std::floor(double(cold.size())*std::clamp(tail_cpu_frac,0.0,1.0)+1e-9));
+        if(cap>0){
+            std::vector<const Group*> stay;stay.reserve(cold.size());
+            // Offload smallest cold experts (1-token first, up to tail_cpu_max_rows) to CPU up to cap.
+            for(int target_rows=1;target_rows<=tail_cpu_max_rows&&cpu.size()<cap;++target_rows){
+                for(const Group*& g:cold){
+                    if(g&&int(g->rows.size())==target_rows&&cpu.size()<cap){cpu.push_back(g);g=nullptr;}
+                }
+            }
+            for(const Group* g:cold)if(g)stay.push_back(g);
+            cold.swap(stay);
+        }
+    }
     if(!prefill&&route_predict_on()){
         std::vector<int> cold_ids;for(const auto* g:cold)cold_ids.push_back(g->expert);
         static std::vector<bool> hot=[&]{std::vector<bool> v(40*384);for(const auto& k:experts->hot_pairs())v[k.first*384+k.second]=true;return v;}();
         route_predict_score(layer,w.host_ids,tokens,cold_ids,[&](int e){return hot[layer*384+e]||
             (decode_raw_cache&&decode_raw_cache->peek(layer*384+e));});
     }
-    if(phase==2&&spec_state()){
-        auto& sp=*spec;const size_t misses=cold.size()+(cpu_misses?0:0);
+    if(active_spec){
+        auto& sp=*active_spec;const size_t misses=cold.size()+spec_hits_layer;
         sp.ema=0.99*sp.ema+0.01*double(misses);sp.cold+=misses;++sp.layers;sp.active_layers+=sp.active();
-        if(sp.layers%4000==0)std::fprintf(stderr,"spec-prefetch layers=%llu active=%.2f predictions=%llu issued=%llu hits=%llu cold=%llu ema=%.2f\n",
+        if(sp.layers%2000==0)std::fprintf(stderr,"spec-prefetch layers=%llu active=%.2f predictions=%llu issued=%llu hits=%llu (ready=%llu inflight=%llu) cold=%llu prec=%.3f rec=%.3f ema=%.2f\n",
             (unsigned long long)sp.layers,double(sp.active_layers)/sp.layers,(unsigned long long)sp.predictions,(unsigned long long)sp.issued,
-            (unsigned long long)sp.hits,(unsigned long long)sp.cold,sp.ema);
+            (unsigned long long)sp.hits,(unsigned long long)sp.ready_hits,(unsigned long long)sp.inflight_hits,
+            (unsigned long long)sp.cold,double(sp.hits)/std::max<uint64_t>(1,sp.issued),
+            double(sp.hits)/std::max<uint64_t>(1,sp.cold),sp.ema);
     }
     if(compact&&!cpu.empty())throw std::logic_error("DeepSeek compact route reached CPU experts");
     // Route observation already counted true residency. Demand offload is kept
@@ -507,8 +584,9 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
     if(moe_shared_host_ready)moe_shared_host_ready();
     // Opt-in tensor-core decode: cold (streamed) experts use the same grouped MMA arithmetic as
     // resident ones, so a token's result does not depend on residency.
-    const bool mma_decode=short_possible&&expert_grouped_enabled()&&expert_grouped_mma_enabled()&&
-        expert_grouped_supported(f.gu_type,f.d_type)&&options.arithmetic==Arithmetic::production;
+    const bool mma_decode=grouped_possible&&expert_grouped_enabled()&&expert_grouped_mma_enabled()&&
+        options.arithmetic==Arithmetic::production;
+    bool x_bf16_ready=false;
     bool metadata_on_device=!single||gpu_metadata;
     auto upload_single_metadata=[&]{
         if(metadata_on_device)return;
@@ -523,9 +601,11 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
             upload_single_metadata();
             const VerifyExpertGroup one{blob,g.offset,nt};
             gpu_check(expert_grouped_gpu(&one,1,f.gu_type,f.d_type,f.up_off,f.down_off,w.x,w.group_rows,w.group_weights,
-                w.group_slots,w.group_act,w.parts,tokens,w.group_gate,size_t(w.max_tokens)*2304*sizeof(float),stream.value));
+                w.group_slots,w.group_act,w.parts,tokens,w.group_gate,size_t(w.max_tokens)*2304*sizeof(float),stream.value,x_bf16_ready));
+            x_bf16_ready=true;
             stats.expert_gpu+=nt;return;
         }
+        x_bf16_ready=false;
         if(!single)gpu_check(gather_rows_gpu(w.x,w.group_rows+g.offset,w.group_x,nt,5120,stream.value));
         const float* input=single?w.x:w.group_x;
         const float* routing=single?w.route_weights+g.slots[0]:w.group_weights+g.offset;
@@ -629,15 +709,51 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
     const bool short_uniform=std::all_of(resident.begin(),resident.end(),[&](const auto& item){return item.first->rows.size()==static_cast<size_t>(tokens);});
     // The grouped kernels match the short path bit for bit and are faster at every
     // measured group count, so they replace the per-bucket selection tables.
-    const bool grouped=short_possible&&expert_grouped_enabled()&&expert_grouped_supported(f.gu_type,f.d_type)&&
+    const bool grouped=grouped_possible&&expert_grouped_enabled()&&
         !resident.empty()&&resident.size()<=48;
     const bool short_batch=grouped||(short_possible&&expert_mixed_short_selected(f.gu_type,f.d_type,tokens,resident.size(),short_uniform));
     // Prefill routed experts on the fused tensor-core kernels (not bit-exact). The activations use the
     // idle group_x scratch and H the idle attention BF16 storage behind group_gate (compact workspace only).
-    const bool fused=prefill&&tokens>=fused_moe_min_tokens()&&fused_moe_enabled()&&options.arithmetic==Arithmetic::production&&
+    const bool fused=!tail_ws&&prefill&&tokens>=fused_moe_min_tokens()&&fused_moe_enabled()&&options.arithmetic==Arithmetic::production&&
         options.compact_workspace&&cpu.empty()&&(cold.empty()||issued)&&!gpu_metadata&&!single&&
         fused_moe_supported(f.gu_type,f.d_type)&&fused_moe_act_bytes(tokens)<=uint64_t(tokens)*8192*4&&
         fused_moe_h_bytes(metadata_offset)<=uint64_t(tokens)*32768*2;
+    auto run_cpu_experts=[&]{
+        if(cpu.empty())return;
+        prefill::LedgerScope cpu_trace(options.trace,"ds41.cpu.experts");
+        struct CpuJob { kernels::cpu::ExpertJobMulti job; std::vector<uint8_t> act,owned; std::vector<float> weights; };
+        std::vector<CpuJob> jobs;
+        auto drain=[&]{
+            std::vector<kernels::cpu::ExpertJobMulti> native;native.reserve(jobs.size());
+            for(auto& item:jobs)native.push_back(item.job);
+            pool->run_split_multi_native(f,native.data(),native.size());
+            for(auto& item:jobs)for(int t=0;t<item.job.nt;++t){
+                float* output=item.job.out[t];
+                for(int d=0;d<5120;++d)output[d]=ggml_bf16_to_fp32(ggml_fp32_to_bf16(output[d]));
+            }
+            jobs.clear();
+        };
+        for(const Group* group:cpu)for(size_t begin=0;begin<group->rows.size();begin+=kernels::cpu::MAXT){
+            if(jobs.size()==kernels::cpu::ExpertPool::kMaxSplitMulti)drain();
+            CpuJob item;item.job.nt=std::min<size_t>(kernels::cpu::MAXT,group->rows.size()-begin);
+            if(experts->transient(layer,group->expert)) { item.owned.resize(f.bytes);experts->copy_blob(layer,group->expert,item.owned.data());item.job.blob=item.owned.data(); }
+            else item.job.blob=experts->blob_stable(layer,group->expert);
+            item.act.resize(item.job.nt*f.act_bytes);item.weights.resize(item.job.nt);
+            for(int t=0;t<item.job.nt;++t){
+                const int row=group->rows[begin+t],slot=group->slots[begin+t];
+                kernels::cpu::native_quant_act(f,w.host_x+int64_t(row)*5120,item.act.data()+t*f.act_bytes);
+                item.job.nact[t]=item.act.data()+t*f.act_bytes;item.job.out[t]=w.host_parts+int64_t(slot)*5120;
+                item.weights[t]=group->weights[begin+t];
+            }
+            item.job.ff_weights=item.weights.data();stats.expert_cpu+=item.job.nt;jobs.push_back(std::move(item));
+        }
+        if(!jobs.empty())drain();
+        for(const Group* group:cpu)for(int slot:group->slots){
+            gpu_check(cudaMemcpyAsync(w.parts+int64_t(slot)*5120,w.host_parts+int64_t(slot)*5120,5120*4,cudaMemcpyHostToDevice,stream.value));
+            stats.cpu_output_h2d_bytes+=5120*4;
+        }
+        cpu.clear();
+    };
     void* fused_xa=w.group_x;void* fused_h=w.group_gate;
     auto fused_run=[&](const FusedMoeBatch& batch,int64_t rows){
         gpu_check(fused_moe_run(batch,f.gu_type,f.d_type,f.up_off,f.down_off,rows,fused_xa,w.group_rows,w.group_weights,
@@ -654,7 +770,56 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
             if(rows)fused_run(batch,rows);
         }
     };
-    if(fused){
+    if(tail_ws){
+        prefill::LedgerScope tail_trace(options.trace,"ds41.moe.tail_ws");
+        upload_single_metadata();
+        std::array<VerifyExpertGroup,48> batch{};int bcnt=0;
+        auto flush_ws=[&]{
+            if(!bcnt)return;
+            gpu_check(expert_grouped_gpu(batch.data(),bcnt,f.gu_type,f.d_type,f.up_off,f.down_off,
+                w.x,w.group_rows,w.group_weights,w.group_slots,w.group_act,w.parts,tokens,
+                w.group_gate,size_t(w.max_tokens)*2304*sizeof(float),stream.value,x_bf16_ready));
+            x_bf16_ready=true;
+            bcnt=0;
+        };
+        auto add_ws=[&](const Group& g,const uint8_t* blob){
+            const int nt=static_cast<int>(g.rows.size());
+            for(int s=0;s<nt;s+=8){
+                if(bcnt==48)flush_ws();
+                batch[bcnt++]={blob,g.offset+s,std::min(8,nt-s)};
+            }
+            stats.expert_gpu+=nt;
+        };
+        for(const auto& item:resident)add_ws(*item.first,item.second);
+        flush_ws();
+        // Overlap CPU computation of 1-token cold experts with GPU resident ws_kernel + PCIe H2D of remaining cold experts!
+        run_cpu_experts();
+        if(issued){
+            constexpr size_t lease_batch=16;
+            std::vector<size_t> leases;leases.reserve(lease_batch);
+            auto flush_cold=[&]{
+                if(leases.empty())return;
+                flush_ws();
+                for(size_t seq:leases)expert_pipeline->release(seq,stream.value);
+                leases.clear();
+            };
+            for(size_t i=0;i<cold.size();++i){
+                const int need_entries=(static_cast<int>(cold[i]->rows.size())+7)/8;
+                if(!leases.empty()&&(leases.size()==lease_batch||bcnt+need_entries>48))flush_cold();
+                size_t sequence=i;
+                if(prefetch_active){sequence=prefetch_positions[layer][cold[i]->expert];retire_expert_prefetch(sequence,stats);}
+                const uint8_t* blob;
+                {prefill::LedgerScope wait_trace(options.trace,"ds41.expert.issuer.wait");blob=expert_pipeline->wait(sequence,stream.value);}
+                add_ws(*cold[i],blob);
+                leases.push_back(sequence);
+                if(prefetch_active)prefetch_cursor=sequence+1;
+            }
+            flush_cold();
+            if(prefetch_active)retire_expert_prefetch(prefetch_offsets[layer+1],stats);
+            else expert_pipeline->finish();
+        }
+        cold.clear();
+    }else if(fused){
         prefill::LedgerScope fused_trace(options.trace,"ds41.moe.fused");
         gpu_check(fused_moe_quantize(w.x,tokens,fused_xa,stream.value));
         std::array<int,385> offsets{};
@@ -670,10 +835,12 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
             batch[count++]={item.second,g.offset,static_cast<int>(g.rows.size())};
         }
         // Gate/Up scratch is unused by the fused grouped path; it holds the BF16 input copy.
-        if(grouped)gpu_check(expert_grouped_gpu(batch.data(),count,f.gu_type,f.d_type,f.up_off,f.down_off,
-            w.x,w.group_rows,w.group_weights,w.group_slots,w.group_act,w.parts,tokens,
-            w.group_gate,size_t(w.max_tokens)*2304*sizeof(float),stream.value));
-        else gpu_check(expert_mixed_short_gpu(batch.data(),count,f.gu_type,f.d_type,f.up_off,f.down_off,
+        if(grouped){
+            gpu_check(expert_grouped_gpu(batch.data(),count,f.gu_type,f.d_type,f.up_off,f.down_off,
+                w.x,w.group_rows,w.group_weights,w.group_slots,w.group_act,w.parts,tokens,
+                w.group_gate,size_t(w.max_tokens)*2304*sizeof(float),stream.value,x_bf16_ready));
+            x_bf16_ready=true;
+        }else gpu_check(expert_mixed_short_gpu(batch.data(),count,f.gu_type,f.d_type,f.up_off,f.down_off,
             w.x,w.group_rows,w.group_weights,w.group_slots,w.group_gate,w.group_up,w.group_act,w.parts,tokens,stream.value));
         for(const auto& item:resident)stats.expert_gpu+=item.first->rows.size();
     }else if(grouped_verify&&!resident.empty()){
@@ -713,7 +880,27 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
         }
         flush();
     }else for(const auto& item:resident)compute(*item.first,item.second);
-    if(fused && issued){
+    if(!spec_inflight.empty()){
+        for(const auto& item:spec_inflight)
+            gpu_check(cudaStreamWaitEvent(stream.value,spec->copied[item.slot]->value,0));
+        if(mma_decode){
+            upload_single_metadata();
+            std::array<VerifyExpertGroup,48> batch{};int count=0;
+            for(const auto& item:spec_inflight){
+                const auto& g=*item.group;
+                if(count==48||g.offset+g.rows.size()>static_cast<size_t>(w.max_tokens))throw std::logic_error("spec inflight group workspace");
+                batch[count++]={item.blob,g.offset,static_cast<int>(g.rows.size())};
+                stats.expert_gpu+=g.rows.size();
+            }
+            gpu_check(expert_grouped_gpu(batch.data(),count,f.gu_type,f.d_type,f.up_off,f.down_off,
+                w.x,w.group_rows,w.group_weights,w.group_slots,w.group_act,w.parts,tokens,
+                w.group_gate,size_t(w.max_tokens)*2304*sizeof(float),stream.value,x_bf16_ready));
+            x_bf16_ready=true;
+        }else for(const auto& item:spec_inflight)compute(*item.group,item.blob);
+    }
+    if(tail_ws){
+        // Already executed resident, cpu, and cold experts in tail_ws block above.
+    }else if(fused && issued){
         // Streamed experts in batches of up to 16 ring leases (ascending expert order), released after their products.
         constexpr size_t lease_batch=16;
         std::vector<size_t> leases;FusedMoeBatch batch;int64_t rows=0;
@@ -802,7 +989,9 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
                 {prefill::LedgerScope wait_trace(options.trace,"ds41.expert.issuer.wait");blob=expert_pipeline->wait(sequence,stream.value);}
                 if(cache_active){
                     prefill::LedgerScope retain_trace(options.trace,"ds41.expert.rawcache.retain");
-                    blob=decode_raw_cache->retain(layer*384+cold[i]->expert,blob,f.bytes);stats.raw_cache_d2d_bytes+=f.bytes;
+                    const uint8_t* retained=decode_raw_cache->retain(layer*384+cold[i]->expert,blob,f.bytes);
+                    if(retained!=blob)stats.raw_cache_d2d_bytes+=f.bytes;
+                    blob=retained;
                 }
                 compute(*cold[i],blob);
                 // Direct GEMV/fused-down still read packed weights through compute.
@@ -851,41 +1040,124 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
         for(int slot:spec->pending){gpu_check(cudaEventRecord(spec->used[slot]->value,stream.value));spec->used_valid[slot]=true;}
         spec->pending.clear();
     }
-    if(!cpu.empty()) {
-        prefill::LedgerScope cpu_trace(options.trace,"ds41.cpu.experts");
-        // One pool batch has at most eight tokens per expert and 96 independent experts.
-        struct CpuJob { kernels::cpu::ExpertJobMulti job; std::vector<uint8_t> act,owned; std::vector<float> weights; };
-        std::vector<CpuJob> jobs;
-        auto drain=[&]{
-            std::vector<kernels::cpu::ExpertJobMulti> native;native.reserve(jobs.size());
-            for(auto& item:jobs)native.push_back(item.job);
-            pool->run_split_multi_native(f,native.data(),native.size());
-            for(auto& item:jobs)for(int t=0;t<item.job.nt;++t){
-                float* output=item.job.out[t];
-                for(int d=0;d<5120;++d)output[d]=ggml_bf16_to_fp32(ggml_fp32_to_bf16(output[d]));
-            }
-            jobs.clear();
-        };
-        for(const Group* group:cpu)for(size_t begin=0;begin<group->rows.size();begin+=kernels::cpu::MAXT){
-            if(jobs.size()==kernels::cpu::ExpertPool::kMaxSplitMulti)drain();
-            CpuJob item;item.job.nt=std::min<size_t>(kernels::cpu::MAXT,group->rows.size()-begin);
-            if(experts->transient(layer,group->expert)) { item.owned.resize(f.bytes);experts->copy_blob(layer,group->expert,item.owned.data());item.job.blob=item.owned.data(); }
-            else item.job.blob=experts->blob_stable(layer,group->expert);
-            item.act.resize(item.job.nt*f.act_bytes);item.weights.resize(item.job.nt);
-            for(int t=0;t<item.job.nt;++t){
-                const int row=group->rows[begin+t],slot=group->slots[begin+t];
-                kernels::cpu::native_quant_act(f,w.host_x+int64_t(row)*5120,item.act.data()+t*f.act_bytes);
-                item.job.nact[t]=item.act.data()+t*f.act_bytes;item.job.out[t]=w.host_parts+int64_t(slot)*5120;
-                item.weights[t]=group->weights[begin+t];
-            }
-            item.job.ff_weights=item.weights.data();stats.expert_cpu+=item.job.nt;jobs.push_back(std::move(item));
-        }
-        if(!jobs.empty())drain();
-        for(const Group* group:cpu)for(int slot:group->slots){
-            gpu_check(cudaMemcpyAsync(w.parts+int64_t(slot)*5120,w.host_parts+int64_t(slot)*5120,5120*4,cudaMemcpyHostToDevice,stream.value));
-            stats.cpu_output_h2d_bytes+=5120*4;
-        }
-    }
+    run_cpu_experts();
     gpu_check(combine_experts_gpu(w.parts,w.route_ids,w.shared_out,w.branch,tokens,6,stream.value));round(w.branch,int64_t(tokens)*5120);
+}
+
+void Runtime::Impl::shared_moe_prefill(int layer,int tokens,Workspace& w,float* out) {
+    prefill::LedgerScope trace(options.trace,"ds41.moe.shared.submit");
+    matmul(tensor(layer,"ffn_gate_shexp"),w.x,w.shared_gate,tokens,w);
+    matmul(tensor(layer,"ffn_up_shexp"),w.x,w.shared_up,tokens,w);
+    gpu_check(swiglu_bf16_gpu(w.shared_gate,w.shared_up,nullptr,w.shared_act,2304,tokens,10.f,stream.value));
+    matmul(tensor(layer,"ffn_down_shexp"),w.shared_act,out,tokens,w);
+}
+
+void Runtime::Impl::route_group_prefill(int layer,int tokens,Workspace& w,int32_t* dev_rows,int32_t* dev_slots,float* dev_weights,int32_t* dev_route_ids,std::array<int,385>& offsets) {
+    route(layer,tokens,w,0);
+    if(dev_route_ids!=w.route_ids)
+        gpu_check(cudaMemcpyAsync(dev_route_ids,w.route_ids,size_t(tokens)*6*sizeof(int32_t),cudaMemcpyDeviceToDevice,stream.value));
+    gpu_check(cudaStreamSynchronize(stream.value));
+    for(int i=0;i<tokens*6;++i)if(w.host_ids[i]<0||w.host_ids[i]>=384||!std::isfinite(w.host_weights[i]))
+        throw std::runtime_error("DeepSeek invalid route in dual prefill layer="+std::to_string(layer));
+    experts->observe_routes(layer,w.host_ids,tokens,0);
+    std::array<int,384> counts{};
+    for(int i=0;i<tokens*6;++i)++counts[w.host_ids[i]];
+    int off=0;
+    for(int e=0;e<384;++e){offsets[e]=off;off+=counts[e];}
+    offsets[384]=off;
+    std::array<int,384> cursor{};
+    for(int e=0;e<384;++e)cursor[e]=offsets[e];
+    for(int t=0;t<tokens;++t)for(int k=0;k<6;++k){
+        const int e=w.host_ids[t*6+k];
+        const int pos=cursor[e]++;
+        w.host_group_rows[pos]=t;
+        w.host_group_slots[pos]=t*6+k;
+        w.host_group_weights[pos]=w.host_weights[t*6+k];
+    }
+    gpu_check(cudaMemcpyAsync(dev_rows,w.host_group_rows,off*sizeof(int32_t),cudaMemcpyHostToDevice,stream.value));
+    gpu_check(cudaMemcpyAsync(dev_slots,w.host_group_slots,off*sizeof(int32_t),cudaMemcpyHostToDevice,stream.value));
+    gpu_check(cudaMemcpyAsync(dev_weights,w.host_group_weights,off*sizeof(float),cudaMemcpyHostToDevice,stream.value));
+}
+
+void Runtime::Impl::moe_dual_prefill(int layer,int n0,int n1,const void* x0_bf16,const void* x1_bf16,
+                                     const int32_t* rows0,const int32_t* slots0,const float* weights0,const int32_t* rids0,const std::array<int,385>& offsets0,float* branch0,
+                                     const int32_t* rows1,const int32_t* slots1,const float* weights1,const int32_t* rids1,const std::array<int,385>& offsets1,float* branch1,
+                                     Workspace& w,ExecutionStats& stats) {
+    prefill::LedgerScope moe_trace(options.trace,"ds41.moe");
+    const auto& f=experts->format(layer);
+    std::array<bool,384> selected{};
+    std::array<const uint8_t*,384> res_blobs{};
+    std::vector<int> cold_ids;
+    for(int e=0;e<384;++e){
+        const int c0=offsets0[e+1]-offsets0[e],c1=offsets1[e+1]-offsets1[e];
+        if(c0==0&&c1==0)continue;
+        selected[e]=true;
+        if(const auto* blob=experts->gpu(layer,e,stream.value,stats,0))res_blobs[e]=blob;
+        else cold_ids.push_back(e);
+    }
+    if(prefetch_active)prune_expert_prefetch(layer,selected,stats);
+    gpu_check(fused_moe_tables(offsets0.data(),384,stream.value,0));
+    gpu_check(fused_moe_tables(offsets1.data(),384,stream.value,1));
+    void* fused_h=w.group_gate;
+    // Store both chunks' BF16-rounded per-slot parts inside idle w.q (<= 503 MB + 503 MB <= 1073 MB):
+    // zero atomicAdd, half DRAM write/read traffic, 100% deterministic & bit-exact with chunk-major!
+    auto* parts0_bf16=reinterpret_cast<uint16_t*>(w.q);
+    auto* parts1_bf16=parts0_bf16+uint64_t(n0)*6*5120;
+    auto run_c0=[&](const FusedMoeBatch& b,int64_t rows){
+        if(rows<=0)return;
+        gpu_check(fused_moe_run(b,f.gu_type,f.d_type,f.up_off,f.down_off,rows,x0_bf16,rows0,weights0,slots0,fused_h,reinterpret_cast<float*>(parts0_bf16),stream.value,0,true));
+        stats.expert_gpu+=rows;
+    };
+    auto run_c1=[&](const FusedMoeBatch& b,int64_t rows){
+        if(rows<=0)return;
+        gpu_check(fused_moe_run(b,f.gu_type,f.d_type,f.up_off,f.down_off,rows,x1_bf16,rows1,weights1,slots1,fused_h,reinterpret_cast<float*>(parts1_bf16),stream.value,1,true));
+        stats.expert_gpu+=rows;
+    };
+    auto run_resident=[&]{
+        for(int first=0;first<384;first+=kFusedMoeBatch){
+            const int end=std::min(384,first+kFusedMoeBatch);
+            FusedMoeBatch b0,b1;b0.e0=b1.e0=first;b0.e1=b1.e1=end;
+            int64_t r0=0,r1=0;
+            for(int e=first;e<end;++e){
+                if(!res_blobs[e])continue;
+                const int c0=offsets0[e+1]-offsets0[e],c1=offsets1[e+1]-offsets1[e];
+                if(c0){b0.blob[e-first]=res_blobs[e];r0+=c0;}
+                if(c1){b1.blob[e-first]=res_blobs[e];r1+=c1;}
+            }
+            run_c0(b0,r0);
+            run_c1(b1,r1);
+        }
+    };
+    if(!prefetch_active||!fused_cold_first.load())run_resident();
+    if(prefetch_active&&!cold_ids.empty()){
+        constexpr size_t lease_batch=32;
+        std::vector<size_t> leases;
+        FusedMoeBatch b0,b1;int64_t r0=0,r1=0;
+        auto flush=[&]{
+            if(leases.empty())return;
+            run_c0(b0,r0);
+            run_c1(b1,r1);
+            for(size_t seq:leases)expert_pipeline->release(seq,stream.value);
+            leases.clear();b0=FusedMoeBatch{};b1=FusedMoeBatch{};r0=r1=0;
+        };
+        for(int e:cold_ids){
+            if(!leases.empty()&&(leases.size()==lease_batch||e-b0.e0>=kFusedMoeBatch))flush();
+            const size_t seq=prefetch_positions[layer][e];
+            retire_expert_prefetch(seq,stats);
+            const uint8_t* blob;
+            {prefill::LedgerScope wt(options.trace,"ds41.expert.issuer.wait");blob=expert_pipeline->wait(seq,stream.value);}
+            if(leases.empty()){b0.e0=b1.e0=e;}
+            b0.e1=b1.e1=e+1;
+            const int c0=offsets0[e+1]-offsets0[e],c1=offsets1[e+1]-offsets1[e];
+            if(c0){b0.blob[e-b0.e0]=blob;r0+=c0;}
+            if(c1){b1.blob[e-b1.e0]=blob;r1+=c1;}
+            leases.push_back(seq);
+            prefetch_cursor=seq+1;
+        }
+        flush();
+    }
+    if(prefetch_active&&fused_cold_first.load())run_resident();
+    if(prefetch_active)retire_expert_prefetch(prefetch_offsets[layer+1],stats);
+    (void)rids0;(void)rids1;(void)branch0;(void)branch1;
 }
 } // namespace strata::models::deepseek41

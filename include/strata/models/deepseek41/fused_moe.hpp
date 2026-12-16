@@ -25,12 +25,12 @@ void fused_moe_set_tile(int rows);
 void fused_moe_set_int8_v2(bool enabled);
 cudaError_t fused_moe_quantize(const float* x, int tokens, void* xa, cudaStream_t stream);
 /// Routed-row offsets per expert (experts + 1 entries, ascending): the work tables of the next runs.
-cudaError_t fused_moe_tables(const int* offsets, int experts, cudaStream_t stream);
+cudaError_t fused_moe_tables(const int* offsets, int experts, cudaStream_t stream, int table_slot = 0);
 /// Gate/up + SwiGLU + down of the batch. src[row]: token of routed row, rw[row]: its route weight, dst[row]: its
-/// per-slot output row (token * 6 + k) in `parts` [.][5120]. `ha`: fused_moe_h_bytes(rows) scratch.
+/// per-slot output row (token * 6 + k) in `parts` [.][5120] (float, or uint16_t BF16 when bf16_out=true).
 cudaError_t fused_moe_run(const FusedMoeBatch& batch, uint32_t gu_type, uint32_t d_type, size_t up_offset, size_t down_offset,
                           int64_t rows, const void* xa, const int32_t* src, const float* rw, const int32_t* dst, void* ha,
-                          float* parts, cudaStream_t stream);
+                          float* parts, cudaStream_t stream, int table_slot = 0, bool bf16_out = false);
 void fused_moe_set_enabled(bool enabled);
 /// BF16 tensor cores with the reference BF16 dequant (activations and H in BF16) instead of int8.
 void fused_moe_set_bf16(bool enabled);

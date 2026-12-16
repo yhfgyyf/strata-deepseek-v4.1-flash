@@ -214,6 +214,133 @@ __global__ void __launch_bounds__(256) rms_resident_q8_kernel(const float* x, co
         q8_block_store(xi, lane, row + (warp + 8 * i) * 36);
     }
 }
+// Fused hc_pre_bf16 + rms_resident_q8 for Decode (width=5120): bit-exact with hc_pre_bf16_gpu + rms_bf16_q8_gpu,
+// eliminates intermediate work.x DRAM write+read and cuts 80 kernel launches/step.
+template<int W>
+__global__ void __launch_bounds__(256) hc_pre_rms_resident_q8_kernel(const float* __restrict__ h, const float* __restrict__ pre,
+                                                                     const float* __restrict__ weight, float* __restrict__ out,
+                                                                     uint8_t* __restrict__ q8, float eps) {
+    constexpr int P = W / 256;
+    const int token = blockIdx.x;
+    const float p0 = pre[token * 4 + 0], p1 = pre[token * 4 + 1], p2 = pre[token * 4 + 2], p3 = pre[token * 4 + 3];
+    const float* hb = h + int64_t(token) * 4 * W + threadIdx.x;
+    float v[P], wv[P];
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        const int col = i * 256;
+        float sum = 0.f;
+        sum += p0 * hb[col];
+        sum += p1 * hb[W + col];
+        sum += p2 * hb[2 * W + col];
+        sum += p3 * hb[3 * W + col];
+        v[i] = __bfloat162float(__float2bfloat16_rn(sum));
+    }
+#pragma unroll
+    for (int i = 0; i < P; ++i) wv[i] = weight ? __ldg(weight + threadIdx.x + i * 256) : 1.f;
+    float square = 0.f;
+#pragma unroll
+    for (int i = 0; i < P; ++i) square += v[i] * v[i];
+    square = sum_block(square);
+    __shared__ float inverse;
+    if (threadIdx.x == 0) inverse = rsqrtf(square / W + eps);
+    __syncthreads();
+    const float inv = inverse;
+    float* o = out + int64_t(token) * W + threadIdx.x;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint8_t* row = q8 + int64_t(token) * (W / 32) * 36;
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        const float xi = __bfloat162float(__float2bfloat16_rn(v[i] * inv * wv[i]));
+        o[i * 256] = xi;
+        q8_block_store(xi, lane, row + (warp + 8 * i) * 36);
+    }
+}
+__global__ void hc_pre_hbf16_vec4_kernel(const uint16_t* __restrict__ x_bf, const float* __restrict__ pre,
+                                         float* __restrict__ out, int hidden, int64_t n4) {
+    const int h4 = hidden >> 2;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += int64_t(gridDim.x) * blockDim.x) {
+        const int token = int(i / h4), d = int(i - int64_t(token) * h4) * 4;
+        const float4 p = __ldg(reinterpret_cast<const float4*>(pre + int64_t(token) * 4));
+        const float ps[4] = {p.x, p.y, p.z, p.w};
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        const uint16_t* base = x_bf + int64_t(token) * 4 * hidden + d;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint2 v = *reinterpret_cast<const uint2*>(base + int64_t(j) * hidden);
+            s0 += ps[j] * __uint_as_float(v.x << 16);
+            s1 += ps[j] * __uint_as_float(v.x & 0xffff0000u);
+            s2 += ps[j] * __uint_as_float(v.y << 16);
+            s3 += ps[j] * __uint_as_float(v.y & 0xffff0000u);
+        }
+        const float2 r01 = __bfloat1622float2(__floats2bfloat162_rn(s0, s1));
+        const float2 r23 = __bfloat1622float2(__floats2bfloat162_rn(s2, s3));
+        *reinterpret_cast<float4*>(out + i * 4) = make_float4(r01.x, r01.y, r23.x, r23.y);
+    }
+}
+__global__ void hc_post_hbf16_vec4_kernel(const uint16_t* __restrict__ x_bf, const float* __restrict__ branch,
+                                          const float* __restrict__ post, const float* __restrict__ comb,
+                                          uint16_t* __restrict__ out_bf, int hidden, int64_t n4) {
+    const int h4 = hidden >> 2;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += int64_t(gridDim.x) * blockDim.x) {
+        const int token = int(i / h4), d = int(i - int64_t(token) * h4) * 4;
+        const uint16_t* base_in = x_bf + int64_t(token) * 4 * hidden + d;
+        uint16_t* base_out = out_bf + int64_t(token) * 4 * hidden + d;
+        const float4 br = *reinterpret_cast<const float4*>(branch + i * 4);
+        const float4 pv = __ldg(reinterpret_cast<const float4*>(post + int64_t(token) * 4));
+        const float ps[4] = {pv.x, pv.y, pv.z, pv.w};
+        const float* cm = comb + int64_t(token) * 16;
+        float4 c[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint2 v = *reinterpret_cast<const uint2*>(base_in + int64_t(j) * hidden);
+            c[j] = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                               __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+        }
+#pragma unroll
+        for (int dst = 0; dst < 4; ++dst) {
+            const float p = ps[dst];
+            float v0 = p * br.x, v1 = p * br.y, v2 = p * br.z, v3 = p * br.w;
+#pragma unroll
+            for (int src = 0; src < 4; ++src) {
+                const float w = __ldg(cm + src * 4 + dst);
+                v0 += w * c[src].x; v1 += w * c[src].y; v2 += w * c[src].z; v3 += w * c[src].w;
+            }
+            const __nv_bfloat162 r01 = __floats2bfloat162_rn(v0, v1);
+            const __nv_bfloat162 r23 = __floats2bfloat162_rn(v2, v3);
+            *reinterpret_cast<uint2*>(base_out + int64_t(dst) * hidden) = make_uint2(*reinterpret_cast<const uint32_t*>(&r01), *reinterpret_cast<const uint32_t*>(&r23));
+        }
+    }
+}
+__global__ void engram_gate_hbf16_reduce_kernel(uint16_t* __restrict__ h_bf, const float* __restrict__ kv,
+                                                const float* __restrict__ qw, const float* __restrict__ kw,
+                                                const uint8_t* __restrict__ image, int width) {
+    const int t = blockIdx.x / 4, c = blockIdx.x % 4;
+    uint16_t* x = h_bf + int64_t(t * 4 + c) * width;
+    const float* key = kv + int64_t(t * 5 + c) * width;
+    float hh = 0, kk = 0, dot = 0;
+    for (int d = threadIdx.x; d < width; d += blockDim.x) {
+        const float xv = __uint_as_float(uint32_t(x[d]) << 16);
+        const float kv_d = key[d];
+        hh += xv * xv; kk += kv_d * kv_d;
+        const float q = xv * qw[c * width + d];
+        dot += (kw ? q * kw[c * width + d] : q) * kv_d;
+    }
+    __shared__ float sums[3], gate;
+    float triple[3] = {hh, kk, dot}; sum_columns(triple);
+    hh = triple[0]; kk = triple[1]; dot = triple[2];
+    if (!threadIdx.x) {
+        sums[0] = hh; sums[1] = kk;
+        dot *= rsqrtf(sums[0] / width + 1e-20f) * rsqrtf(sums[1] / width + 1e-20f) * rsqrtf(float(width));
+        float input = sqrtf(fmaxf(fabsf(dot), 1e-6f)); if (dot < 0) input = -input;
+        gate = image && image[t] ? 0.f : sigmoid(input);
+    }
+    __syncthreads();
+    const float* value = kv + int64_t(t * 5 + 4) * width;
+    for (int d = threadIdx.x; d < width; d += blockDim.x) {
+        const float xv = __uint_as_float(uint32_t(x[d]) << 16);
+        reinterpret_cast<__nv_bfloat16*>(x)[d] = __float2bfloat16_rn(xv + gate * value[d]);
+    }
+}
 std::atomic<bool> rms_resident_enabled{true};
 } // namespace boundary_detail
 using namespace boundary_detail;
@@ -238,6 +365,11 @@ cudaError_t rms_bf16_q8_gpu(const float* x, const float* w, float* out, void* q8
         default: return cudaErrorNotSupported;
     }
 }
+cudaError_t hc_pre_rms_bf16_q8_gpu(const float* h, const float* pre, const float* w, float* out, void* q8, int width, int tokens, float eps, cudaStream_t s) {
+    if (!h || !pre || !out || !q8 || width != 5120 || tokens < 1 || eps <= 0 || !rms_resident_enabled.load()) return cudaErrorNotSupported;
+    hc_pre_rms_resident_q8_kernel<5120><<<tokens, 256, 0, s>>>(h, pre, w, out, static_cast<uint8_t*>(q8), eps);
+    return cudaGetLastError();
+}
 cudaError_t hc_pre_bf16_gpu(const float* x, const float* pre, float* out, int hidden, int tokens, cudaStream_t s) {
     if (hidden < 1 || tokens < 1) return cudaErrorInvalidValue;
     hc_pre_fused_kernel<<<grid(int64_t(hidden)*tokens),256,0,s>>>(x,pre,out,hidden,int64_t(hidden)*tokens); return cudaGetLastError();
@@ -258,5 +390,24 @@ cudaError_t engram_gate_bf16_gpu(float* h,const float* kv,const float* qw,const 
 cudaError_t hc_split_warp_gpu(const float* x,const float* s,const float* b,float* p,float* q,float* c,int n,float e,int it,cudaStream_t stream){
  if(n<1||e<=0||it<1)return cudaErrorInvalidValue;
  hc_split_warp_kernel<<<(n+7)/8,128,0,stream>>>(x,s,b,p,q,c,n,e,it);return cudaGetLastError();
+}
+cudaError_t hc_pre_hbf16_gpu(const uint16_t* x_bf, const float* pre, float* out, int hidden, int tokens, cudaStream_t s) {
+    if (!x_bf || !pre || !out || hidden < 4 || (hidden & 3) || tokens < 1) return cudaErrorInvalidValue;
+    const int64_t n4 = int64_t(hidden >> 2) * tokens;
+    hc_pre_hbf16_vec4_kernel<<<grid(n4), 256, 0, s>>>(x_bf, pre, out, hidden, n4);
+    return cudaGetLastError();
+}
+cudaError_t hc_post_hbf16_gpu(const uint16_t* x_bf, const float* branch, const float* post, const float* comb,
+                              uint16_t* out_bf, int hidden, int tokens, cudaStream_t s) {
+    if (!x_bf || !branch || !post || !comb || !out_bf || hidden < 4 || (hidden & 3) || tokens < 1) return cudaErrorInvalidValue;
+    const int64_t n4 = int64_t(hidden >> 2) * tokens;
+    hc_post_hbf16_vec4_kernel<<<grid(n4), 256, 0, s>>>(x_bf, branch, post, comb, out_bf, hidden, n4);
+    return cudaGetLastError();
+}
+cudaError_t engram_gate_hbf16_gpu(uint16_t* h_bf, const float* kv, const float* qw, const float* kw,
+                                  const uint8_t* image, int n, int d, cudaStream_t stream) {
+    if (!h_bf || !kv || !qw || n < 1 || d < 1) return cudaErrorInvalidValue;
+    engram_gate_hbf16_reduce_kernel<<<n * 4, 256, 0, stream>>>(h_bf, kv, qw, kw, image, d);
+    return cudaGetLastError();
 }
 } // namespace strata::models::deepseek41

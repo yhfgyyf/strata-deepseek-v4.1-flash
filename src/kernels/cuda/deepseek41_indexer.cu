@@ -132,48 +132,88 @@ __device__ __forceinline__ unsigned radix_key(float f) {
 __global__ void __launch_bounds__(1024) select_topk_kernel(const float* scores, const int32_t* blocks, int64_t* out,
                                                           int rows, int key_rows, int64_t start, int ratio) {
     constexpr int K = 512, T = 1024;
-    const int token = blockIdx.x, tid = threadIdx.x;
+    const int token = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const float* s = scores + int64_t(token) * rows;
-    __shared__ unsigned hist[256];
+    __shared__ unsigned hist[4][256];
+    __shared__ unsigned wsum[8];
     __shared__ unsigned s_prefix, s_want;
     __shared__ int positions[K];
     __shared__ int count;
-    __shared__ int scan[T];
+    __shared__ int warp_totals[32];
     if (tid == 0) count = 0;
     unsigned prefix = 0, mask = 0, want = K;
     const bool all = rows <= K;
     if (!all) {
+        const int bank = warp & 3;
         for (int shift = 24; shift >= 0; shift -= 8) {
-            if (tid < 256) hist[tid] = 0;
+            hist[tid >> 8][tid & 255] = 0;
             __syncthreads();
             for (int i = tid; i < rows; i += T) {
                 const unsigned k = radix_key(s[i]);
-                if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1u);
+                if ((k & mask) == prefix) atomicAdd(&hist[bank][(k >> shift) & 255], 1u);
             }
             __syncthreads();
-            if (tid == 0) {
-                unsigned acc = 0; int d = 255;
-                for (; d > 0; --d) { if (acc + hist[d] >= want) break; acc += hist[d]; }
-                s_want = want - acc; s_prefix = prefix | (unsigned(d) << shift);
+            if (tid < 256) {
+                const int bin = 255 - tid;
+                const unsigned c = hist[0][bin] + hist[1][bin] + hist[2][bin] + hist[3][bin];
+                unsigned v = c;
+#pragma unroll
+                for (int d = 1; d < 32; d <<= 1) {
+                    const unsigned n = __shfl_up_sync(0xffffffffu, v, d);
+                    if (lane >= d) v += n;
+                }
+                if (lane == 31) wsum[warp] = v;
+                hist[1][tid] = c;
+                hist[2][tid] = v;
+            }
+            __syncthreads();
+            if (tid < 8) {
+                unsigned v = wsum[tid];
+#pragma unroll
+                for (int d = 1; d < 8; d <<= 1) {
+                    const unsigned n = __shfl_up_sync(0xffu, v, d);
+                    if (tid >= d) v += n;
+                }
+                wsum[tid] = v;
+            }
+            __syncthreads();
+            if (tid < 256) {
+                const unsigned woff = warp ? wsum[warp - 1] : 0u;
+                const unsigned incl = woff + hist[2][tid];
+                const unsigned excl = incl - hist[1][tid];
+                if ((excl < want && incl >= want) || (tid == 255 && incl < want)) {
+                    s_want = want - excl;
+                    s_prefix = prefix | (unsigned(255 - tid) << shift);
+                }
             }
             __syncthreads();
             want = s_want; prefix = s_prefix; mask |= 255u << shift;
             __syncthreads();
         }
     }
-    // Rank equal keys by index: contiguous chunks per thread and a block exclusive scan.
+    // Rank equal keys by index: contiguous chunks per thread and a 2-barrier warp-level exclusive scan.
     const int chunk = (rows + T - 1) / T, b0 = min(rows, tid * chunk), b1 = min(rows, b0 + chunk);
     int eq = 0;
     if (!all) for (int i = b0; i < b1; ++i) eq += radix_key(s[i]) == prefix;
-    scan[tid] = eq;
-    __syncthreads();
-    for (int off = 1; off < T; off <<= 1) {
-        const int v = tid >= off ? scan[tid - off] : 0;
-        __syncthreads();
-        scan[tid] += v;
-        __syncthreads();
+    int wv = eq;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, wv, d);
+        if (lane >= d) wv += n;
     }
-    int rank = scan[tid] - eq;
+    if (lane == 31) warp_totals[warp] = wv;
+    __syncthreads();
+    if (warp == 0) {
+        int wt = warp_totals[lane];
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, wt, d);
+            if (lane >= d) wt += n;
+        }
+        warp_totals[lane] = wt;
+    }
+    __syncthreads();
+    int rank = (warp ? warp_totals[warp - 1] : 0) + wv - eq;
     for (int i = b0; i < b1; ++i) {
         bool take;
         if (all) take = true;

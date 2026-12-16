@@ -1,13 +1,32 @@
 #include "runtime_internal.hpp"
 #include "strata/core/spec_prob.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/prefill/ledger_scope.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <limits>
 
 namespace strata::models::deepseek41 {
+namespace {
+int draft_no_pad_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_DS41_DRAFT_NO_PAD");
+        if (!v || !v[0]) return 1;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+bool draft_dp4a_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS41_DRAFT_DP4A");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+}
 void DraftWork::init(WorkspaceLayout& layout,int vocab) {
     if(vocab<1||vocab>129280)throw std::invalid_argument("draft workspace vocabulary");
     auto f=[&](uint64_t n){return layout.alloc<float>(n);};
@@ -94,6 +113,13 @@ void draft_matrix_product(const Matrix& m,const float* x,float* out,int tokens,c
     const int block_bytes=m.type==2?18:34;
     const auto* packed=static_cast<const uint8_t*>(m.data)+offset/32*block_bytes;
     if(tokens<=8){
+        if(m.type==8 && m.packed_bf16 && arithmetic==Arithmetic::production && ldx==k && ldy==n &&
+           draft_no_pad_mode()==1 && kernels::native_q8_1_bytes(k, tokens) <= uint64_t(5120)*2304*2){
+            kernels::native_quantize_q8_1(x, work.expert_gate, k, tokens, stream);
+            kernels::native_q8_0_mmvq(packed, work.expert_gate, out, k, n, tokens, stream);
+            if(round_output)gpu_check(round_bf16_strided_gpu(out,tokens,n,ldy,stream));
+            return;
+        }
         for(int t=0;t<tokens;++t){
             if(m.packed_bf16&&arithmetic==Arithmetic::production)
                 gpu_check(packed_bf16_gemv_gpu(packed,m.type,x+int64_t(t)*ldx,out+int64_t(t)*ldy,n,k,1,stream));
@@ -155,7 +181,22 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
     auto check_cancel=[&]{if(c.check_cancel)c.check_cancel();};
     auto round=[&](float* x,uint64_t n){if(c.arithmetic==Arithmetic::production)gpu_check(round_bf16_gpu(x,n,stream));};
     auto matmul=[&](const Matrix& m,const float* x,float* out,int tokens,Workspace& work,int rows=0,int64_t ldx=0,
-                   int64_t ldy=0,uint64_t offset=0,bool round_output=true){
+                   int64_t ldy=0,uint64_t offset=0,bool round_output=true,bool prepared_q8=false){
+        if(draft_dp4a_enabled()&&m.type==8&&m.packed_bf16&&c.arithmetic==Arithmetic::production&&tokens>=2&&tokens<=8){
+            const int n=rows?rows:m.rows,k=m.cols;
+            if(!ldx)ldx=k;if(!ldy)ldy=n;
+            if(ldx==k&&ldy==n&&k%32==0&&offset%32==0&&kernels::native_q8_1_bytes(k,tokens)<=uint64_t(5120)*2304*2){
+                const uint8_t* packed=static_cast<const uint8_t*>(m.data)+offset/32*34;
+                if(!prepared_q8)kernels::native_quantize_q8_1(x,w.expert_gate,k,tokens,stream);
+                const bool rounded=round_output&&kernels::native_mmvq_try_rounded(8,packed,w.expert_gate,out,k,n,tokens,stream);
+                if(!rounded){
+                    kernels::native_q8_0_mmvq(packed,w.expert_gate,out,k,n,tokens,stream);
+                    if(round_output)gpu_check(round_bf16_strided_gpu(out,tokens,n,ldy,stream));
+                }
+                if(c.stats)++c.stats->draft_batch_projection_calls;
+                return;
+            }
+        }
         if(c.batch_projection&&tokens==draft_tokens&&(m.type==0||m.type==2||m.type==8||m.type==13||m.type==14||m.type==30)){
             const int n=rows?rows:m.rows,k=m.cols;const bool packed=m.type==2||m.type==8||m.type==13||m.type==14;
             const int block=(m.type==13||m.type==14)?256:32;
@@ -180,10 +221,12 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
     const int updates=reuse?int(position-context_cache->position):window;
     const int64_t update_begin=position-updates;
     // Retain the original GEMM shape for resident BF16 context weights. Their
-    // wide projection changes rounding between 64 and 128 columns; packed
-    // weights use fixed 512-row tiles and retain the 64-column update path.
-    const int minimum_projection=weights.dense.at("fc.weight").type==30?128:64;
-    const int projected=reuse&&updates>0?std::max(updates,minimum_projection):updates;
+    // wide projection changes rounding between 64 and 128 columns; packed Q8_0
+    // weights avoid 64-row zero-padding when updates <= 8 (STRATA_DS41_DRAFT_NO_PAD=1/2).
+    const auto& fc_weight=weights.dense.at("fc.weight");
+    const bool no_pad_small=draft_no_pad_mode()>0 && reuse && updates>0 && updates<=8 && fc_weight.type==8 && fc_weight.packed_bf16;
+    const int minimum_projection=fc_weight.type==30?128:64;
+    const int projected=no_pad_small?updates:(reuse&&updates>0?std::max(updates,minimum_projection):updates);
     if(context_cache){context_cache->position=-1;context_cache->weights=&weights;}
     if(hidden!=d.main_hidden)gpu_check(cudaMemcpyAsync(d.main_hidden,hidden,int64_t(window)*15360*4,cudaMemcpyDeviceToDevice,stream));
     dump("draft.main_hidden",d.main_hidden,{window,15360});
@@ -194,7 +237,10 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
             gpu_check(cudaMemsetAsync(d.inject_hidden+int64_t(updates)*15360,0,int64_t(projected-updates)*15360*4,stream));
             input_hidden=d.inject_hidden;
         }
-        matmul(weights.dense.at("fc.weight"),input_hidden,d.main_x,projected,w);
+        if(no_pad_small && draft_no_pad_mode()==1)
+            draft_matrix_product(fc_weight,input_hidden,d.main_x,projected,c.blas,stream,w,c.arithmetic);
+        else
+            matmul(fc_weight,input_hidden,d.main_x,projected,w);
         dump("draft.fc",d.main_x,{updates,5120});
         gpu_check((c.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(d.main_x,static_cast<const float*>(weights.dense.at("enc.output_norm.weight").data),d.main_x,5120,projected,g.norm_eps,stream));
         dump("draft.main_x",d.main_x,{updates,5120});
@@ -229,7 +275,11 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
         const std::string prefix="draft.blk."+std::to_string(layer)+".";
         dump(prefix+"attn_norm",d.x,{draft_tokens,5120});
         if(updates){
-            matmul(weights.tensor(layer,"attn_kv"),d.main_x,d.seed_kv,projected,w);norm(d.seed_kv,"attn_kv_a_norm",d.seed_kv,512,updates,layer);
+            if(no_pad_small && draft_no_pad_mode()==1)
+                draft_matrix_product(weights.tensor(layer,"attn_kv"),d.main_x,d.seed_kv,projected,c.blas,stream,w,c.arithmetic);
+            else
+                matmul(weights.tensor(layer,"attn_kv"),d.main_x,d.seed_kv,projected,w);
+            norm(d.seed_kv,"attn_kv_a_norm",d.seed_kv,512,updates,layer);
             gpu_check(rotate_gpu(d.seed_kv,1,512,updates,update_begin,g,false,false,stream));round(d.seed_kv,int64_t(updates)*512);
             dump(prefix+"seed_kv",d.seed_kv,{updates,512});
         }
@@ -279,13 +329,26 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
         gpu_check(rotate_gpu(d.q,64,512,draft_tokens,position,g,false,true,stream));round(d.q,draft_tokens*32768);
         dump(prefix+"attention",d.q,{draft_tokens,64,512});
         const auto& wo=weights.tensor(layer,"attn_output_a");
-        const bool grouped=c.batch_projection&&draft_tokens==5&&(wo.type==0||wo.type==30||wo.type==8)&&wo.elements>=uint64_t(8)*1024*4096&&wo.cols==4096&&
-            draft_projection5_grouped_gpu(wo.data,wo.type,d.q,d.o_low,1024,4096,32768,8192,8,
-                wo.type==8?int64_t(1024)*4096/32*34:int64_t(1024)*4096*(wo.type==0?4:2),4096,1024,
-                wo.packed_bf16&&c.arithmetic==Arithmetic::production,c.arithmetic==Arithmetic::production,stream)==cudaSuccess;
-        if(grouped){if(c.stats)c.stats->draft_batch_projection_calls+=8;}
-        else for(int group=0;group<8;++group)matmul(wo,d.q+group*4096,d.o_low+group*1024,draft_tokens,w,1024,32768,8192,int64_t(group)*1024*4096);
-        matmul(weights.tensor(layer,"attn_output_b"),d.o_low,d.branch,draft_tokens,w);
+        const auto& wb=weights.tensor(layer,"attn_output_b");
+        const bool dp4a_out_a=draft_dp4a_enabled()&&c.arithmetic==Arithmetic::production&&wo.type==8&&wo.packed_bf16&&
+            wo.cols==4096&&wo.rows==8192&&draft_tokens>=2&&draft_tokens<=8&&
+            kernels::native_deepseek_output_a_batch(8,wo.data,d.q,w.expert_gate,d.o_low,draft_tokens,stream);
+        bool prepared_o_low=false;
+        if(dp4a_out_a){
+            if(wb.type==8&&wb.packed_bf16){
+                kernels::native_round_quantize_q8_1(d.o_low,w.expert_gate,8192,draft_tokens,stream);
+                prepared_o_low=true;
+            }else gpu_check(round_bf16_gpu(d.o_low,int64_t(draft_tokens)*8192,stream));
+            if(c.stats)c.stats->draft_batch_projection_calls+=8;
+        }else{
+            const bool grouped=c.batch_projection&&(draft_tokens==5||draft_tokens==7)&&(wo.type==0||wo.type==30||wo.type==8)&&wo.elements>=uint64_t(8)*1024*4096&&wo.cols==4096&&
+                (draft_tokens==5?draft_projection5_grouped_gpu:draft_projection7_grouped_gpu)(wo.data,wo.type,d.q,d.o_low,1024,4096,32768,8192,8,
+                    wo.type==8?int64_t(1024)*4096/32*34:int64_t(1024)*4096*(wo.type==0?4:2),4096,1024,
+                    wo.packed_bf16&&c.arithmetic==Arithmetic::production,c.arithmetic==Arithmetic::production,stream)==cudaSuccess;
+            if(grouped){if(c.stats)c.stats->draft_batch_projection_calls+=8;}
+            else for(int group=0;group<8;++group)matmul(wo,d.q+group*4096,d.o_low+group*1024,draft_tokens,w,1024,32768,8192,int64_t(group)*1024*4096);
+        }
+        matmul(wb,d.o_low,d.branch,draft_tokens,w,0,0,0,0,true,prepared_o_low);
         dump(prefix+"attn_out",d.branch,{draft_tokens,5120});
         gpu_check((c.arithmetic==Arithmetic::production?hc_post_bf16_gpu:hc_post_gpu)(d.h,d.branch,d.post,d.comb,d.h,5120,draft_tokens,stream));
         dump(prefix+"attn_post",d.h,{draft_tokens,4,5120});
@@ -444,14 +507,19 @@ DraftProposal Session::propose(int first,const kernels::SamplerParams& sampling)
     prefill::LedgerScope trace(r.options.trace,"ds41.draft");
     s.check_cancel();const auto before=std::chrono::steady_clock::now();auto& d=*r.draft_work;
     const int window=std::min<int64_t>(128,s.position);const int64_t begin=s.position-window;
+    const auto* kv_cache=r.options.dspark_incremental_kv?s.draft_kv.get():nullptr;
+    const bool partial_hidden=draft_no_pad_mode()>0 && !s.capture.enabled() && kv_cache && window==128 &&
+        kv_cache->weights==r.draft_weights.get() && kv_cache->position>=128 && kv_cache->position<=s.position &&
+        s.position-kv_cache->position<=128;
+    const int copy_start=partial_hidden?(window-int(s.position-kv_cache->position)):0;
     if(draft_group_enabled_value()){
-        for(int t=0;t<window;){
+        for(int t=copy_start;t<window;){
             const int at=int((begin+t)%128),n=std::min(window-t,128-at);
             gpu_check(cudaMemcpyAsync(d.main_hidden+int64_t(t)*15360,s.draft_hidden+int64_t(at)*15360,int64_t(n)*15360*4,
                 cudaMemcpyDeviceToDevice,r.stream.value));
             t+=n;
         }
-    }else for(int t=0;t<window;++t)gpu_check(cudaMemcpyAsync(d.main_hidden+int64_t(t)*15360,
+    }else for(int t=copy_start;t<window;++t)gpu_check(cudaMemcpyAsync(d.main_hidden+int64_t(t)*15360,
         s.draft_hidden+((begin+t)%128)*15360,15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
     DraftContext context{r.model,r.options.arithmetic,*r.draft_weights,d,s.work,r.blas,r.stream.value,
                          &s.capture,[&]{s.check_cancel();}};

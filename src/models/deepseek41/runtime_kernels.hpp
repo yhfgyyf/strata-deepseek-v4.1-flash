@@ -5,6 +5,8 @@
 namespace strata::models::deepseek41 {
 cudaError_t init_residual_gpu(const void* embeddings, int type, const int* ids, const float* image_values,
                              const uint8_t* image, float* residual, float* pre, int tokens, cudaStream_t stream);
+cudaError_t init_residual_bf16_gpu(const void* embeddings, int type, const int* ids, const float* image_values,
+                                   const uint8_t* image, uint16_t* residual_bf16, float* pre, int tokens, cudaStream_t stream);
 cudaError_t mean_residual_gpu(const float* residual, float* mean, int tokens, cudaStream_t stream);
 cudaError_t gather_rows_gpu(const float* input, const int* rows, float* output, int tokens, int width,
                           cudaStream_t stream);
@@ -12,6 +14,16 @@ cudaError_t scatter_expert_gpu(const float* input, const int* slots, float* part
                              int top_k, cudaStream_t stream);
 cudaError_t combine_experts_gpu(const float* parts, const int* ids, const float* shared, float* out,
                                int tokens, int top_k, cudaStream_t stream);
+cudaError_t combine_experts_bf16_gpu(const uint16_t* parts, const int* ids, const float* shared, float* out,
+                                    int tokens, int top_k, bool round_bf16, cudaStream_t stream);
+cudaError_t dual_combine_hc_post_swap_bf16_gpu(
+    const uint16_t* parts0, const int* ids0, const float* shared0, const float* post0, const float* comb0, int n0,
+    const uint16_t* parts1, const int* ids1, const float* shared1, const float* post1, const float* comb1, int n1,
+    float* work_h, uint16_t* h_bf16_lo, uint16_t* h_bf16_hi, int split_tok, int top_k, cudaStream_t stream);
+cudaError_t dual_combine_hc_post_hbf16_gpu(
+    const uint16_t* parts0, const int* ids0, const float* shared0, const float* post0, const float* comb0, int n0,
+    const uint16_t* parts1, const int* ids1, const float* shared1, const float* post1, const float* comb1, int n1,
+    uint16_t* h0_bf16, uint16_t* h1_bf16, int top_k, cudaStream_t stream);
 cudaError_t pool_groups_gpu(const float* kv, const float* gate, const float* previous_kv,
                            const float* previous_gate, float* out, int groups, bool starts_odd,
                            cudaStream_t stream);
