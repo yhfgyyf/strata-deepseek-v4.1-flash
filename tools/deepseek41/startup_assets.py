@@ -86,14 +86,15 @@ def gsq_launch_proof(cfg):
     runtime = Path(cfg["runtime_dir"])
     runtime.mkdir(parents=True, exist_ok=True)
     proof = runtime / ("gsq-vision-" + hashlib.sha256(content).hexdigest() + ".proof")
-    with tempfile.NamedTemporaryFile(dir=runtime, delete=False) as stream:
-        temp = Path(stream.name)
-        try:
+    fd, temp_name = tempfile.mkstemp(dir=runtime)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
             stream.write(content)
             stream.flush()
-            os.replace(temp, proof)
-        finally:
-            temp.unlink(missing_ok=True)
+        os.replace(temp, proof)
+    finally:
+        temp.unlink(missing_ok=True)
     return str(proof)
 
 

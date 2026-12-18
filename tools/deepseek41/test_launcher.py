@@ -187,7 +187,7 @@ class Configuration(ManagerFixture):
         rows = "0, GPU-a, NVIDIA L20, 49140, 49000, 0, 8.9\n1, GPU-b, NVIDIA L20, 49140, 49000, 0, 8.9\n"
         original_read = Path.read_text
         def read(path, *args, **kwargs):
-            return "MemAvailable: 180000000 kB\n" if str(path) == "/proc/meminfo" else original_read(path, *args, **kwargs)
+            return "MemAvailable: 180000000 kB\n" if path.as_posix() == "/proc/meminfo" else original_read(path, *args, **kwargs)
         for visible, processes, expected in (("0,1", "", True), ("GPU-b,GPU-a", "", True),
                                              ("0,0", "", False), ("0", "", False),
                                              ("0,1", "GPU-b, 1234\n", False)):
@@ -398,9 +398,10 @@ class Lifecycle(ManagerFixture):
             self.manager.python.parent.mkdir(parents=True)
             self.manager.python.symlink_to(sys.executable)
         self.driver = self.root / "supervise.py"
+        win_py_override = ("launcher.Manager.python=property(lambda _s: Path(sys.executable))\n" if os.name == "nt" else "")
         self.driver.write_text("import sys\nfrom pathlib import Path\nsys.path.insert(0," + repr(str(SOURCE_ROOT)) + ")\n"
                               "from tools.deepseek41 import launcher\nlauncher.ROOT=Path(" + repr(str(self.root)) + ")\n"
-                              "launcher.ENTRY=Path(" + repr(str(self.service)) + ")\n"
+                              "launcher.ENTRY=Path(" + repr(str(self.service)) + ")\n" + win_py_override +
                               "a=launcher.parser().parse_args()\nlauncher.supervise(launcher.Manager(a.config),a.instance,a.timeout)\n")
         self.real_popen = subprocess.Popen
         def popen(command, **kwargs):
