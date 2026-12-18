@@ -825,9 +825,10 @@ def supervise(manager, instance, timeout):
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((cfg.get("host", "127.0.0.1"), cfg.get("port", 30011)))
         save()
+        worker_env = dict(os.environ, STRATA_STOP_FILE=str(stop_flag)) if os.name == "nt" else None
         worker = subprocess.Popen([str(manager.python), "-u", str(ENTRY), "--config", str(manager.config),
                                    "--ready-file", str(ready_path)], cwd=ROOT, stdin=subprocess.DEVNULL,
-                                  **_popen_detached_kwargs())
+                                  env=worker_env, **_popen_detached_kwargs())
         if os.name == "nt":
             from serve import winjob
             winjob.contain(worker)
@@ -855,6 +856,9 @@ def supervise(manager, instance, timeout):
         if worker is not None and worker.poll() is None:
             # First let the Python frontend close the native engine and its cache normally.
             if os.name == "nt":
+                if not stop_flag.exists():
+                    with contextlib.suppress(OSError):
+                        private_json(stop_flag, {"requested": time.time()})
                 with contextlib.suppress(OSError):
                     os.kill(worker.pid, signal.CTRL_BREAK_EVENT)
                 try:
@@ -862,10 +866,10 @@ def supervise(manager, instance, timeout):
                 except subprocess.TimeoutExpired:
                     worker.terminate()
                     with contextlib.suppress(subprocess.TimeoutExpired):
-                        worker.wait(timeout=15)
+                        worker.wait(timeout=5)
                     if worker.poll() is None:
                         worker.kill()
-                        worker.wait(timeout=10)
+                        worker.wait(timeout=5)
             else:
                 worker.terminate()
                 try:

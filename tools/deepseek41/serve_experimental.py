@@ -227,7 +227,11 @@ def main():
             private_json(args.ready_file, {"pid": os.getpid(), "host": server.server_address[0],
                                            "port": server.server_address[1]})
         print("DeepSeek ready on {}:{}".format(*server.server_address[:2]), flush=True)
-        while not stop.wait(1):
+        stop_file = os.environ.get("STRATA_STOP_FILE")
+        while not stop.wait(0.25):
+            if stop_file and Path(stop_file).exists():
+                stop.set()
+                break
             if not engine.alive():
                 raise RuntimeError("native engine exited")
     finally:

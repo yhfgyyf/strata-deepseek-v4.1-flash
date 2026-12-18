@@ -110,7 +110,10 @@ class Downloads(unittest.TestCase):
 
     def test_modified_file_invalidates_verification_receipt(self):
         self.download()
+        before = self.path.stat()
         self.path.write_bytes(b"x" + self.data[1:])
+        if self.path.stat().st_mtime_ns == before.st_mtime_ns:
+            os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns + 10_000_000))
         with self.assertRaisesRegex(ValueError, "SHA256"):
             self.download()
 
@@ -375,7 +378,9 @@ s=ThreadingHTTPServer(('127.0.0.1',c['port']),Handler)
 threading.Thread(target=s.serve_forever,daemon=True).start()
 if not c.get('fixture_no_ready'):Path(a.ready_file).write_text(json.dumps({'pid':os.getpid()}))
 print('fixture service ready',flush=True)
-while not stop.wait(.02):pass
+stop_file=os.environ.get('STRATA_STOP_FILE')
+while not stop.wait(.02):
+ if stop_file and Path(stop_file).exists():break
 s.shutdown();s.server_close()
 '''
 
