@@ -142,6 +142,17 @@ class Downloads(unittest.TestCase):
             self.assertEqual(asset["repository"], "AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF")
             self.assertEqual(asset["revision"], "b8bca19979431f96126ceac8cbe0ee7160a28f8a")
 
+    def test_1214_uncensored_catalog_has_seven_shards_sidecars_and_tokenizer(self):
+        assets = downloads.catalog("GSQ-RCO-IQ2_XS-1214-Uncensored")
+        self.assertEqual(len(assets), 10)
+        self.assertEqual([a["role"] for a in assets].count("main"), 7)
+        self.assertEqual(assets[7]["path"], "DeepSeek-V4.1-Flash-1214-DSpark.gguf")
+        self.assertEqual(assets[8]["path"], "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf")
+        self.assertEqual(assets[9]["path"], "tokenizer.json")
+        for asset in assets[:9]:
+            self.assertEqual(asset["repository"], "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF")
+            self.assertEqual(asset["revision"], "e16033bb865f15aa492b7ab4a8d97c23ed5d88a3")
+
 
 class ManagerFixture(unittest.TestCase):
     def setUp(self):
@@ -225,7 +236,8 @@ class Configuration(ManagerFixture):
         result = self.manager.save_config(dict(api_key="", prefix_cache_mib=512))
         self.assertEqual(Path(result["backup"]).read_bytes(), original)
         self.assertEqual(self.manager.config_value()["api_key"], "private-test-key")
-        self.assertEqual(self.manager.config.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.manager.config.stat().st_mode & 0o777, 0o600)
         with self.assertRaisesRegex(ValueError, "requires api_key"):
             self.manager.save_config(clear_api_key=True)
         self.assertEqual(self.manager.config_value()["api_key"], "private-test-key")
@@ -243,6 +255,7 @@ class Configuration(ManagerFixture):
         self.manager.save_config(dict(draft="assets/draft.gguf"))
         self.assertEqual(self.manager.config_value(resolve=True)["draft"], str(self.root / "assets/draft.gguf"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
     def test_config_symlink_uses_same_paths_and_process_ownership(self):
         self.manager.save_config(dict(draft="assets/draft.gguf"))
         alias=self.root/"alias/config.json";alias.parent.mkdir();alias.symlink_to(self.manager.config)
@@ -296,6 +309,24 @@ class Configuration(ManagerFixture):
             self.assertTrue(self.manager.stop()["ok"])
         self.assertFalse(self.manager.status()["running"])
 
+    def test_1214_prebuilt_mode_and_user_data_dir(self):
+        prebuilt_bin = self.root / "bin" / launcher.ENGINE_NAME
+        prebuilt_bin.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_bin.write_bytes(b"prebuilt")
+        prebuilt_bin.chmod(0o755)
+        user_dir = self.root / "user-data"
+        with patch.dict(os.environ, {"STRATA_USER_DATA_DIR": str(user_dir),
+                                     "STRATA_DEFAULT_VARIANT": "GSQ-RCO-IQ2_XS-1214-Uncensored",
+                                     "STRATA_DEFAULT_SOURCE": "huggingface"}):
+            mgr = launcher.Manager()
+            self.assertEqual(mgr.config, (user_dir / "config.local.json").resolve())
+            plan = mgr.plan()
+            self.assertEqual(plan["variant"], "GSQ-RCO-IQ2_XS-1214-Uncensored")
+            self.assertEqual(plan["source"], "huggingface")
+            self.assertEqual(len(plan["assets"]), 10)
+            self.assertTrue(plan["prebuilt"])
+            self.assertFalse(plan["build"])
+
     def test_current_process_identity_is_stable(self):
         record = dict(pid=os.getpid(), identity=launcher.process_identity(os.getpid()))
         time.sleep(.03)
@@ -328,6 +359,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 p=argparse.ArgumentParser();p.add_argument('--config');p.add_argument('--ready-file');a=p.parse_args()
 c=json.loads(Path(a.config).read_text());stop=threading.Event()
 signal.signal(signal.SIGTERM,lambda *_:stop.set())
+if hasattr(signal,'SIGBREAK'):signal.signal(signal.SIGBREAK,lambda *_:stop.set())
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*_):pass
  def do_GET(self):
@@ -357,8 +389,14 @@ class Lifecycle(ManagerFixture):
         self.manager.save_config(dict(port=self.port))
         self.service = self.root / "fake_service.py"
         self.service.write_text(FAKE_SERVICE)
-        self.manager.python.parent.mkdir(parents=True)
-        self.manager.python.symlink_to(sys.executable)
+        if os.name == "nt":
+            self.py_patch = patch.object(launcher.Manager, "python",
+                                         new_callable=lambda: property(lambda _self: Path(sys.executable)))
+            self.py_patch.start()
+            self.addCleanup(self.py_patch.stop)
+        else:
+            self.manager.python.parent.mkdir(parents=True)
+            self.manager.python.symlink_to(sys.executable)
         self.driver = self.root / "supervise.py"
         self.driver.write_text("import sys\nfrom pathlib import Path\nsys.path.insert(0," + repr(str(SOURCE_ROOT)) + ")\n"
                               "from tools.deepseek41 import launcher\nlauncher.ROOT=Path(" + repr(str(self.root)) + ")\n"

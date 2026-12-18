@@ -17,6 +17,11 @@
 #include <string>
 #ifdef __linux__
 #include <sys/mman.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace strata::models::deepseek41 {
@@ -64,6 +69,8 @@ public:
     void reset(){
 #ifdef __linux__
         if(reservation_)munmap(reservation_,reserved_);
+#elif defined(_WIN32)
+        if(reservation_)VirtualFree(reservation_,0,MEM_RELEASE);
 #endif
         reservation_=nullptr;data_=nullptr;reserved_=bytes_=0;
     }
@@ -123,6 +130,16 @@ public:
         const auto base=reinterpret_cast<uintptr_t>(reservation_);
         data_=reinterpret_cast<uint8_t*>((base+2*page-1)/page*page);
         if(mprotect(data_,bytes_,PROT_READ|PROT_WRITE)||madvise(data_,bytes_,MADV_NOHUGEPAGE)){reset();return false;}
+        info.logical=count;info.mapped=bytes_;info.required_huge_percent=0;info.mode="ordinary_blocks";
+        info.allocation_ms=host_elapsed(start);return true;
+#elif defined(_WIN32)
+        const auto start=std::chrono::steady_clock::now();
+        bytes_=(count+page-1)/page*page;reserved_=bytes_+3*page;
+        reservation_=VirtualAlloc(nullptr,reserved_,MEM_RESERVE,PAGE_NOACCESS);
+        if(!reservation_){reserved_=bytes_=0;return false;}
+        const auto base=reinterpret_cast<uintptr_t>(reservation_);
+        data_=reinterpret_cast<uint8_t*>((base+2*page-1)/page*page);
+        if(!VirtualAlloc(data_,bytes_,MEM_COMMIT,PAGE_READWRITE)){reset();return false;}
         info.logical=count;info.mapped=bytes_;info.required_huge_percent=0;info.mode="ordinary_blocks";
         info.allocation_ms=host_elapsed(start);return true;
 #else

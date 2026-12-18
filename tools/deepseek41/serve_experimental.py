@@ -10,13 +10,14 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tools.deepseek41.startup_assets import GSQ_VARIANT, GSQ_VARIANTS, GSQ_VISION_BIAS, VARIANTS, prepare, vision_enabled, gsq_ple_model
+from tools.deepseek41.startup_assets import (GSQ_1214_UNCENSORED_VARIANT, GSQ_VARIANT, GSQ_VARIANTS, GSQ_VISION_BIAS,
+                                            VARIANTS, prepare, vision_enabled, gsq_ple_model)
 from tools.deepseek41.hash_proof import GSQ_ENGRAM_FILE
 
 
 def load_config(path):
     path = Path(path).resolve()
-    cfg = json.loads(path.read_text())
+    cfg = json.loads(path.read_text(encoding="utf-8"))
     host, port = cfg.get("host", "127.0.0.1"), cfg.get("port", 30011)
     if host not in ("127.0.0.1", "localhost", "::1") and not cfg.get("api_key"):
         raise ValueError("a non-loopback DeepSeek API requires api_key")
@@ -29,7 +30,7 @@ def load_config(path):
     peer = cfg.get("pipeline_peer", -1)
     if type(peer) is not int or peer < -1 or peer == 0:
         raise ValueError("pipeline_peer must be -1 or a positive CUDA device index")
-    if type(cfg.get("huge_pinned_memory", True)) is not bool:
+    if type(cfg.get("huge_pinned_memory", sys.platform.startswith("linux"))) is not bool:
         raise ValueError("huge_pinned_memory must be a boolean")
     if type(cfg.get("decode_cpu_misses", False)) is not bool:
         raise ValueError("decode_cpu_misses must be a boolean")
@@ -48,7 +49,8 @@ def load_config(path):
         if not runtime.is_absolute():
             runtime = path.parent / runtime
         cfg["runtime_dir"] = str(runtime)
-        for name, filename in (("costs", "dspark-costs-rtxpro6000.txt"),
+        costs_file = "dspark-costs-rtxpro6000-1214.txt" if variant == GSQ_1214_UNCENSORED_VARIANT else "dspark-costs-rtxpro6000.txt"
+        for name, filename in (("costs", costs_file),
                                ("draft_input_vocab", "draft-input-vocab-114801.bin"),
                                ("draft_output_vocab", "draft-vocab-90000.bin")):
             cfg.setdefault(name, str(ROOT / "data" / filename))
@@ -73,6 +75,12 @@ def load_config(path):
         cfg["_gsq_vision_bias"] = str(bias)
     if type(cfg.get("prefix_cache_mib", 0)) is not int or not 0 <= cfg.get("prefix_cache_mib", 0) <= 4096:
         raise ValueError("prefix_cache_mib must be an integer from 0 to 4096")
+    if "sampling" in cfg and not isinstance(cfg["sampling"], dict):
+        raise ValueError("sampling must be an object")
+    if "repeat_stop_tokens" in cfg and (type(cfg["repeat_stop_tokens"]) is not int or cfg["repeat_stop_tokens"] < 0):
+        raise ValueError("repeat_stop_tokens must be a non-negative integer")
+    if "reasoning_loop_recovery" in cfg and cfg["reasoning_loop_recovery"] not in (False, True, "stop", "recover"):
+        raise ValueError('reasoning_loop_recovery must be false, true, "stop", or "recover"')
     for name in ("engine", "model", "draft", "tokenizer", "integrity", "profile", "heat",
                  "costs", "draft_input_vocab", "draft_output_vocab", "mmproj", "log"):
         value = cfg.get(name)
@@ -97,8 +105,12 @@ def load_config(path):
     if not os.access(cfg["engine"], os.X_OK):
         raise ValueError("engine must be executable")
     if variant:
-        prefix = "DeepSeek-V4.1-Flash-1017-" + (GSQ_VARIANT if variant in GSQ_VARIANTS else variant)
-        shards = 6 if gsq_ple_model(cfg) else 4 if variant in GSQ_VARIANTS else 7
+        if variant == GSQ_1214_UNCENSORED_VARIANT:
+            prefix = "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS"
+            shards = 7
+        else:
+            prefix = "DeepSeek-V4.1-Flash-1017-" + (GSQ_VARIANT if variant in GSQ_VARIANTS else variant)
+            shards = 6 if gsq_ple_model(cfg) else 4 if variant in GSQ_VARIANTS else 7
         if Path(cfg["model"]).name != prefix + f"-00001-of-{shards:05d}.gguf":
             count = "six" if shards == 6 else "four" if shards == 4 else "seven"
             raise ValueError("model must name the first of the " + count + " " + variant + " shards")
@@ -182,21 +194,28 @@ def main():
         os.environ.setdefault("STRATA_DS41_SEG0_KV", "0")
         os.environ.setdefault("STRATA_DS41_SPEC_PREFETCH", "0")
     os.environ["STRATA_DS41_PIPELINE_PEER"] = str(cfg.get("pipeline_peer", -1))
-    os.environ["STRATA_DS41_NO_HUGE"] = "0" if cfg.get("huge_pinned_memory", True) else "1"
+    os.environ["STRATA_DS41_NO_HUGE"] = "0" if cfg.get("huge_pinned_memory", sys.platform.startswith("linux")) else "1"
     os.environ["STRATA_DS41_DECODE_CPU_MISSES"] = "1" if cfg.get("decode_cpu_misses", False) else "0"
     os.environ["STRATA_DS41_PIPELINE_CONTIGUOUS"] = "1" if cfg.get("pipeline_contiguous", False) else "0"
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_: stop.set())
     engine = DeepSeekEngine(command, 1048576, 1, True, True, log_path=cfg.get("log"),
                            prefix_cache_mib=cfg.get("prefix_cache_mib", 0))
     server = None
     try:
         tokenizer = DeepSeekTokenizer(cfg["tokenizer"])
+        sampling_defaults = {"temperature": 1.0, "top_k": 0, "top_p": 0.95}
+        if cfg.get("sampling"):
+            sampling_defaults.update(cfg["sampling"])
         service = DeepSeekService(engine, tokenizer, cfg.get("alias", "deepseek-v4.1"),
                                  vision=cfg["vision"],
-                                 sampling_defaults={"temperature": 0.0, "top_k": 1,
-                                                    "top_p": 1.0, "seed": 1234})
+                                 sampling_defaults=sampling_defaults)
+        if "repeat_stop_tokens" in cfg:
+            service.repeat_stop_tokens = cfg["repeat_stop_tokens"]
+        service.reasoning_loop_recovery = cfg.get("reasoning_loop_recovery", "recover")
         service.set_shared({"max_tokens": 32768})
         service.api_key = cfg.get("api_key", "")
         server = serve(service, cfg.get("host", "127.0.0.1"), cfg.get("port", 30011))

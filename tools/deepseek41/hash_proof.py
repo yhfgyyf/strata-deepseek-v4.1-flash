@@ -55,21 +55,42 @@ GSQ_PLE_SHA256 = [
 ]
 # AtomicChat IQ2_XS at b8bca19979431f96126ceac8cbe0ee7160a28f8a.
 GSQ_UNCENSORED_SHARD4_SHA256 = "18305a5afbf8087e1f88a9f2978cc74650357f482629d346349ed374cb7c8451"
+# AtomicChat 1214 Uncensored IQ2_XS (7-shard PLE) at e16033bb865f15aa492b7ab4a8d97c23ed5d88a3.
+GSQ_1214_UNCENSORED_SHA256 = [
+    "5ef51ba8a14107cb4d9f331f2cc2aa6135c35804747b59e8c71d39bf2e4182fa",
+    "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84",
+    "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93",
+    "5ed8039e0d981727731e417130c085fda9417e2a9b532cf5196f514b101af30d",
+    "9bad3325918997991598b67483e225a7f2d2fedf3dde526aaad1505c7372b805",
+    "2f6c5fcc35608e2f1589746d87f60aa27820a12433beeb08e46ad3f70ea709cc",
+    "0ed2ca84572b5dfa27ae46d089b3c70d6ec94ac556963da5f58fd04ccc3df8d8",
+]
+SIDECARS_1214 = {
+    "draft": "d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c",
+    "vision": "f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437",
+}
 
 
 def approved_files(paths, main_q2_k_xl=False, sidecars_1017=False, main_gsq_rco=False,
-                   main_gsq_rco_uncensored=False):
+                   main_gsq_rco_uncensored=False, main_gsq_rco_1214_uncensored=False):
     if main_gsq_rco_uncensored:
         main_gsq_rco = True
-    if main_q2_k_xl and main_gsq_rco:
+    if sum(bool(x) for x in (main_q2_k_xl, main_gsq_rco, main_gsq_rco_1214_uncensored)) > 1:
         raise ValueError("choose one main model variant")
     result = []
-    expected = {**EXPECTED, **(SIDECARS_1017 if sidecars_1017 or main_gsq_rco else {})}
+    sidecars = SIDECARS_1214 if main_gsq_rco_1214_uncensored else (SIDECARS_1017 if sidecars_1017 or main_gsq_rco else {})
+    expected = {**EXPECTED, **sidecars}
     for kind, path in paths.items():
         if not path:
             continue
         match = re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", path.name)
-        if kind == "main" and main_gsq_rco:
+        if kind == "main" and main_gsq_rco_1214_uncensored:
+            if not match or int(match[3]) != 7 or not 1 <= int(match[2]) <= 7:
+                raise ValueError("GSQ-RCO 1214 requires seven main shards")
+            result.extend(
+                ("main." + str(i), path.with_name(f"{match[1]}-{i:05d}-of-00007.gguf"), digest)
+                for i, digest in enumerate(GSQ_1214_UNCENSORED_SHA256, 1))
+        elif kind == "main" and main_gsq_rco:
             if match and int(match[3]) == 6 and 1 <= int(match[2]) <= 6 and not main_gsq_rco_uncensored:
                 result.extend(
                     ("main." + str(i), path.with_name(f"{match[1]}-{i:05d}-of-00006.gguf"), digest)
@@ -105,10 +126,10 @@ def identity(path):
 
 
 def verify(paths, output, main_q2_k_xl=False, sidecars_1017=False, main_gsq_rco=False,
-           main_gsq_rco_uncensored=False):
+           main_gsq_rco_uncensored=False, main_gsq_rco_1214_uncensored=False):
     records = []
     for kind, path, expected in approved_files(paths, main_q2_k_xl, sidecars_1017, main_gsq_rco,
-                                              main_gsq_rco_uncensored):
+                                              main_gsq_rco_uncensored, main_gsq_rco_1214_uncensored):
         before = identity(path)
         digest = hashlib.sha256()
         started = time.monotonic()
@@ -140,17 +161,19 @@ if __name__ == "__main__":
     parser.add_argument("--main-gsq-rco", action="store_true", help="verify the approved 1017 GSQ-RCO IQ2_XS four-shard checkpoint and its external Engram")
     parser.add_argument("--main-gsq-rco-uncensored", action="store_true",
                         help="verify the approved AtomicChat IQ2_XS checkpoint and shared Engram; use the output as explicit integrity config")
+    parser.add_argument("--main-gsq-rco-1214-uncensored", action="store_true",
+                        help="verify the approved AtomicChat 1214 Uncensored IQ2_XS seven-shard PLE checkpoint and 1214 sidecars")
     args = parser.parse_args()
     if args.quantized_draft:
-        if args.main_gsq_rco or args.main_gsq_rco_uncensored:
-            parser.error("GSQ-RCO requires the original 1017 draft")
+        if args.main_gsq_rco or args.main_gsq_rco_uncensored or args.main_gsq_rco_1214_uncensored:
+            parser.error("GSQ-RCO requires the matching draft model")
         if not args.draft:
             parser.error("--quantized-draft requires --draft")
         EXPECTED["draft"] = "9269e73cbd04c493d2510d3513da85429441949f6f10ed8130392ae0de2a949b"
     if args.sidecars_1017:
-        if args.quantized_draft:
-            parser.error("--sidecars-1017 conflicts with --quantized-draft")
+        if args.quantized_draft or args.main_gsq_rco_1214_uncensored:
+            parser.error("--sidecars-1017 conflicts with --quantized-draft and --main-gsq-rco-1214-uncensored")
         EXPECTED["draft"] = "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a"
         EXPECTED["vision"] = "9a1ef7c40d0d702c7ed8c5f863f60abae64091387ba3fce0ad19ce9beeda3bf9"
     verify({kind: getattr(args, kind) for kind in EXPECTED}, args.output, args.main_q2_k_xl,
-           args.sidecars_1017, args.main_gsq_rco, args.main_gsq_rco_uncensored)
+           args.sidecars_1017, args.main_gsq_rco, args.main_gsq_rco_uncensored, args.main_gsq_rco_1214_uncensored)

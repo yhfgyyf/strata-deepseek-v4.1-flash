@@ -1,0 +1,15 @@
+{
+  "engine": "../build/strata-deepseek41-experimental",
+  "variant": "GSQ-RCO-IQ2_XS-1214-Uncensored",
+  "model": "/path/to/GSQ-RCO-IQ2_XS-1214-Uncensored/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf",
+  "draft": "/path/to/GSQ-RCO-IQ2_XS-1214-Uncensored/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+  "mmproj": "/path/to/GSQ-RCO-IQ2_XS-1214-Uncensored/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+  "vision": true,
+  "tokenizer": "/path/to/shared/tokenizer.json",
+  "runtime_dir": "../runtime/gsq-rco-iq2-xs-1214-uncensored",
+  "host": "127.0.0.1",
+  "port": 30011,
+  "alias": "deepseek-v4.1-flash-1214-uncensored-gsq-rco",
+  "prefix_cache_mib": 1024,
+  "log": "../runtime/gsq-rco-iq2-xs-1214-uncensored/engine.log"
+}

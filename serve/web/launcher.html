@@ -26,7 +26,7 @@
         <div class="section-title"><span class="step">01</span><div><h2>Model and files</h2><p>Use original GGUF files. No conversion needed.</p></div></div>
         <form id="config-form">
           <label for="variant">Model variant</label>
-          <select id="variant" name="variant"><option>GSQ-RCO-IQ2_XS</option><option>GSQ-RCO-IQ2_XS-Uncensored</option><option>UD-Q2_K_XL</option><option>UD-IQ3_XXS</option></select>
+          <select id="variant" name="variant"><option value="GSQ-RCO-IQ2_XS-1214-Uncensored">GSQ-RCO-IQ2_XS-1214-Uncensored (1214 · 7-shard PLE)</option><option value="GSQ-RCO-IQ2_XS">GSQ-RCO-IQ2_XS</option><option value="GSQ-RCO-IQ2_XS-Uncensored">GSQ-RCO-IQ2_XS-Uncensored</option><option value="UD-Q2_K_XL">UD-Q2_K_XL</option><option value="UD-IQ3_XXS">UD-IQ3_XXS</option></select>
           <div class="pair"><div><label for="source">Download source</label><select id="source"><option value="modelscope">ModelScope</option><option value="huggingface">Hugging Face</option><option value="hf-mirror">HF Mirror</option></select></div><div><label for="data-dir">Model directory</label><input id="data-dir" autocomplete="off"></div></div>
           <label class="check"><input id="no-proxy" type="checkbox">Download models directly without a proxy</label>
           <p class="hint">Initial setup needs hundreds of GB. Existing files are verified and partial downloads resume. The selected source is never changed automatically.</p>
@@ -60,7 +60,7 @@
           <div class="actions wrap"><button id="plan">Review setup plan</button><button id="doctor">Check requirements</button></div>
           <div id="plan-view" class="plan"><p class="hint">Save the configuration to review files and required disk space.</p></div>
           <div class="actions wrap"><button id="prepare-launch" class="primary">Set up and start</button><button id="prepare">Set up only</button></div>
-          <p class="hint">Already set up? Use Start model above. CUDA 13.2, CMake 3.24+, and a C++ compiler are required.</p>
+          <p id="setup-hint" class="hint">Missing model files are automatically downloaded with resume and SHA-256 verification. Already set up? Use Start model above.</p>
         </section>
         <section class="card">
           <div class="section-title"><span class="step">03</span><div><h2>Progress and logs</h2><p id="progress-label">No setup job yet</p></div></div>
@@ -70,7 +70,7 @@
         </section>
       </div>
     </div>
-    <footer>Linux x86-64 · RTX PRO 6000 Blackwell · The manager listens on localhost only. Closing this page does not stop the model.</footer>
+    <footer>Linux x86-64 &amp; Windows x64 · NVIDIA CUDA · The manager listens on localhost only. Closing this page does not stop the model.</footer>
   </main>
 </body>
 </html>

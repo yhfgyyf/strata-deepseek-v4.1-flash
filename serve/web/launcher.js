@@ -21,6 +21,9 @@ function fill(config) {
   $("prefix-cache").value=c.prefix_cache_mib??0; $("hot-bytes").value=c.hot_bytes??"";
   $("cuda").value=s.cuda; $("build-dir").value=s.build_dir; $("ggml-dir").value=s.ggml_dir; $("jobs").value=s.jobs;
   $("api-key").value=""; $("clear-key").checked=false; $("key-status").textContent=config.has_api_key?"Set":"Not set";
+  if($("setup-hint")) $("setup-hint").textContent=config.prebuilt
+    ?"Prebuilt engine bundled. Missing model files download automatically with resume and SHA-256 verification."
+    :"Missing model files download automatically with resume and SHA-256 verification. Building from source requires CUDA 13.2, CMake 3.24+, and a C++ compiler.";
   dirty=false; $("dirty").textContent=config.exists?"Configuration saved":"Save the configuration to get started";
 }
 function payload() {
@@ -63,7 +66,14 @@ async function refresh() {
 async function logs() { const value=await api("logs?kind="+logKind); const el=$("logs"),bottom=el.scrollTop+el.clientHeight>=el.scrollHeight-20; el.textContent=value.text||"No logs yet.";if(bottom)el.scrollTop=el.scrollHeight; }
 async function action(fn) { if(busy)return;busy=true;updateControls();try{await fn();await refresh();await logs();}catch(e){notice(e.message);}finally{busy=false;updateControls();} }
 $("config-form").addEventListener("input",edit);
-$("variant").addEventListener("change",()=>{ updateControls();notice("Model changed. Select Use model paths, or enter the existing files for this model."); });
+$("variant").addEventListener("change",()=>{
+  updateControls();
+  const uncensored=$("variant").value.includes("Uncensored");
+  const mirrorNote=uncensored && $("source").value==="modelscope"
+    ?" AtomicChat uncensored variants are hosted on Hugging Face / HF Mirror (not ModelScope)."
+    :"";
+  notice("Model changed. Select Use model paths, or enter the existing files for this model."+mirrorNote);
+});
 $("config-form").addEventListener("submit",e=>{e.preventDefault();action(async()=>{const v=await api("config",payload());const state=await api("state");fill(state.config);notice("Configuration saved."+(v.backup?" A backup of the previous version was saved.":""),true);});});
 $("use-default-paths").addEventListener("click",()=>action(async()=>{const v=payload();v.reset_paths=true;for(const key of ["model","draft","tokenizer","mmproj","engine","profile","heat","integrity"])delete v.set[key];await api("config",v);const state=await api("state");fill(state.config);notice("Default paths saved for the selected model and directory.",true);}));
 $("plan").addEventListener("click",()=>action(async()=>{if(dirty)throw new Error("Save the configuration before reviewing the setup plan.");const p=await api("plan");const box=$("plan-view");box.replaceChildren();const title=document.createElement("strong");title.textContent=`To download: ${(p.download_bytes/2**30).toFixed(2)} GiB · ${p.assets.length} files`;box.append(title);const list=document.createElement("ul");for(const a of p.assets){const li=document.createElement("li");li.textContent=`${a.exists?(a.size_matches?"Needs verification":"Size mismatch; original file preserved"):a.partial_bytes?"Resume":"Download"} · ${a.path} · ${(a.bytes/2**30).toFixed(2)} GiB`;if(a.exists&&!a.size_matches)li.className="bad";list.append(li);}for(const d of p.disks){const li=document.createElement("li");li.textContent=`${d.path}: ${(d.free_bytes/2**30).toFixed(1)} GiB free${d.enough?"":"; insufficient space"}`;if(!d.enough)li.className="bad";list.append(li);}box.append(list);}));

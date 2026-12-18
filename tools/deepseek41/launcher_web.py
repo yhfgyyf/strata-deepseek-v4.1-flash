@@ -4,6 +4,7 @@ import json
 import secrets
 import threading
 import urllib.parse
+import urllib.request
 import webbrowser
 
 from tools.deepseek41.launcher import ROOT
@@ -51,10 +52,10 @@ def make_server(manager, port=30010):
                 return
             try:
                 if path == "/":
-                    html = (ROOT / "serve/web/launcher.html").read_text().replace("%%TOKEN%%", token)
+                    html = (ROOT / "serve/web/launcher.html").read_text(encoding="utf-8").replace("%%TOKEN%%", token)
                     self.reply(200, html, "text/html; charset=utf-8")
                 elif path in ("/launcher.js", "/launcher.css"):
-                    self.reply(200, (ROOT / "serve/web" / path[1:]).read_text(),
+                    self.reply(200, (ROOT / "serve/web" / path[1:]).read_text(encoding="utf-8"),
                                "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
                 elif path == "/api/state":
                     self.reply(200, dict(config=manager.public_config(), service=manager.status(), job=manager.job()))
@@ -121,8 +122,29 @@ def make_server(manager, port=30010):
     return server
 
 
+def _manager_already_running(port):
+    if not port:
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/", timeout=1.5) as response:
+            body = response.read(4096).decode("utf-8", errors="ignore")
+        return "Strata · DeepSeek Manager" in body
+    except OSError:
+        return False
+
+
 def run(manager, port=30010, open_browser=True):
-    server = make_server(manager, port)
+    try:
+        server = make_server(manager, port)
+    except OSError:
+        if _manager_already_running(port):
+            url = f"http://127.0.0.1:{port}/"
+            print("DeepSeek manager already running: " + url, flush=True)
+            if open_browser:
+                webbrowser.open(url)
+            return
+        raise
     url = f"http://127.0.0.1:{server.server_port}/"
     print("DeepSeek manager: " + url, flush=True)
     print("Closing this page or manager leaves the managed model running; use Stop to end it.", flush=True)

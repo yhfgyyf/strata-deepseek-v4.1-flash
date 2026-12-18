@@ -11,8 +11,9 @@ import urllib.parse
 import urllib.request
 
 from tools.deepseek41.hash_proof import GSQ_ENGRAM_FILE
-from tools.deepseek41.startup_assets import (GSQ_UNCENSORED_VARIANT, GSQ_VARIANTS, GSQ_VISION_BIAS,
-                                            GSQ_VISION_BIAS_SHA256, TOKENIZER_SHA256, VARIANTS, vision_enabled, gsq_ple_model)
+from tools.deepseek41.startup_assets import (GSQ_1214_UNCENSORED_VARIANT, GSQ_UNCENSORED_VARIANT, GSQ_VARIANTS,
+                                            GSQ_VISION_BIAS, GSQ_VISION_BIAS_SHA256, TOKENIZER_SHA256, VARIANTS,
+                                            vision_enabled, gsq_ple_model)
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = ("modelscope", "huggingface", "hf-mirror")
@@ -23,7 +24,7 @@ def private_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(value, stream, indent=2)
             stream.write("\n")
             stream.flush()
@@ -36,7 +37,7 @@ def private_json(path, value):
 
 def read_json(path, default=None):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
 
@@ -49,6 +50,26 @@ def identity(path):
 def catalog(variant, mmproj=True):
     if variant not in VARIANTS:
         raise ValueError("unsupported model variant")
+    if variant == GSQ_1214_UNCENSORED_VARIANT:
+        m1214 = read_json(ROOT / "data/models-gsq-rco-uncensored-1214.json")
+        selected = []
+        for entry in m1214["files"]:
+            name = entry["path"]
+            if "GSQ-RCO-IQ2_XS-" in name:
+                role = "main"
+            elif "DSpark" in name:
+                role = "draft"
+            elif name.startswith("mmproj-"):
+                if not mmproj:
+                    continue
+                role = "mmproj"
+            else:
+                continue
+            selected.append(dict(entry, repository=m1214["repository"], revision=m1214["huggingface_revision"], role=role))
+        selected.append(dict(path="tokenizer.json", bytes=6367257, sha256=TOKENIZER_SHA256, role="tokenizer",
+                             repository="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                             revision="1589ebaad349c28fa53ee02584ff0b48c1728522"))
+        return selected
     ud = read_json(ROOT / "data/models-1017.json")
     gsq = read_json(ROOT / "data/models-gsq-rco-1017.json") if variant in GSQ_VARIANTS else None
     main = (read_json(ROOT / "data/models-gsq-rco-uncensored-1017.json")
@@ -190,8 +211,13 @@ def download_file(asset, source, receipts, no_proxy=False, progress=lambda **_: 
             if done != asset["bytes"]:
                 raise ValueError("incomplete download; rerun to resume: " + str(partial))
     verify_file(partial, asset, receipts, progress)
-    # link() provides no-clobber publication on the same filesystem; the verified inode is retained.
-    os.link(partial, target)
-    partial.unlink()
+    # link() provides no-clobber publication on the same filesystem; fall back to replace() if hard links are unsupported.
+    try:
+        os.link(partial, target)
+        partial.unlink()
+    except OSError:
+        if target.exists():
+            raise
+        os.replace(partial, target)
     receipts.pop(str(partial.absolute()), None)
     receipts[str(target.absolute())] = dict(identity=identity(target), sha256=asset["sha256"])

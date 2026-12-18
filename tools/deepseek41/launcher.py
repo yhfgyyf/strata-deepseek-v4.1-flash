@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
-import fcntl
+import ctypes
 import hashlib
 import json
 import math
@@ -22,23 +22,159 @@ import time
 import urllib.error
 import urllib.request
 
+if os.name == "nt":
+    import msvcrt
+    fcntl = None
+else:
+    import fcntl
+    msvcrt = None
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.deepseek41.download_assets import (SOURCES, assets_for_config, download_file, private_json, read_json)
-from tools.deepseek41.startup_assets import GSQ_VARIANT, GSQ_UNCENSORED_VARIANT, GSQ_VARIANTS, VARIANTS, vision_enabled
+from tools.deepseek41.startup_assets import (GSQ_1214_UNCENSORED_VARIANT, GSQ_VARIANT, GSQ_UNCENSORED_VARIANT,
+                                            GSQ_VARIANTS, VARIANTS, vision_enabled)
 
 ENTRY = ROOT / "tools/deepseek41/serve_experimental.py"
+ENGINE_NAME = "strata-deepseek41-experimental.exe" if os.name == "nt" else "strata-deepseek41-experimental"
 PATH_KEYS = ("engine", "model", "draft", "mmproj", "tokenizer", "runtime_dir", "profile", "heat", "integrity",
              "costs", "draft_input_vocab", "draft_output_vocab", "log")
 EDIT_KEYS = set(PATH_KEYS) | {"variant", "host", "port", "alias", "api_key", "vision", "hot_bytes", "prefix_cache_mib",
                               "pipeline_peer", "huge_pinned_memory", "decode_cpu_misses", "pipeline_contiguous"}
-SETUP_DEFAULTS = dict(source="modelscope", data_dir=str(ROOT / "models"), build_dir=str(ROOT / "build"),
-                      cuda="/usr/local/cuda-13.2/bin/nvcc", ggml_dir="", jobs=2, no_proxy=False)
+
+
+def user_data_dir():
+    override = os.environ.get("STRATA_USER_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    if ROOT.exists() and os.access(ROOT, os.W_OK):
+        return ROOT
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / "Strata-DeepSeek41"
+    base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+    return base / "strata-deepseek41"
+
+
+def default_build_dir():
+    if (ROOT / "bin" / ENGINE_NAME).is_file():
+        return str(ROOT / "bin")
+    return str(user_data_dir() / "build")
+
+
+def default_cuda():
+    if os.name == "nt":
+        cuda_path = os.environ.get("CUDA_PATH", "").strip()
+        if cuda_path:
+            candidate = Path(cuda_path) / "bin/nvcc.exe"
+            if candidate.is_file():
+                return str(candidate)
+        return shutil.which("nvcc") or "nvcc"
+    preferred = Path("/usr/local/cuda-13.2/bin/nvcc")
+    return str(preferred) if preferred.is_file() else (shutil.which("nvcc") or str(preferred))
+
+
+def default_variant():
+    chosen = os.environ.get("STRATA_DEFAULT_VARIANT", "").strip()
+    return chosen if chosen in VARIANTS else GSQ_VARIANT
+
+
+def default_source():
+    chosen = os.environ.get("STRATA_DEFAULT_SOURCE", "").strip()
+    return chosen if chosen in SOURCES else "modelscope"
+
+
+def is_prebuilt_engine(engine_path):
+    path = Path(engine_path)
+    if not path.is_file():
+        return False
+    if os.environ.get("STRATA_PREBUILT") == "1" or not (ROOT / "CMakeLists.txt").is_file():
+        return True
+    try:
+        return path.parent.resolve() == (ROOT / "bin").resolve()
+    except OSError:
+        return False
+
+
+def _popen_detached_kwargs():
+    if os.name == "nt":
+        return dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return dict(start_new_session=True)
+
+
+SETUP_DEFAULTS = dict(source=default_source(), data_dir=str(user_data_dir() / "models"), build_dir=default_build_dir(),
+                      cuda=default_cuda(), ggml_dir="", jobs=2, no_proxy=False)
+
+
+def _win_process_identity(pid):
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                    ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                                    ctypes.POINTER(wintypes.FILETIME))
+    k32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD))
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+            return None
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not k32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                   ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        size = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return None
+        start = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return dict(win_start=start, image=hashlib.sha256(buf.value.lower().encode("utf-8")).hexdigest())
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _win_terminate_pid(pid):
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+    if not handle:
+        return False
+    try:
+        return bool(k32.TerminateProcess(handle, 1))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _win_available_ram_bytes():
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(MemoryStatusEx)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not k32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    return int(status.ullAvailPhys)
 
 
 def process_identity(pid):
     """PID reuse and zombie processes must not be mistaken for a running owned service."""
     try:
+        if os.name == "nt":
+            return _win_process_identity(pid)
         if sys.platform.startswith("linux"):
             proc = Path("/proc") / str(int(pid))
             fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
@@ -46,7 +182,6 @@ def process_identity(pid):
                 return None
             return dict(start=fields[19], boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                         command=hashlib.sha256((proc / "cmdline").read_bytes()).hexdigest())
-        # Used by the management UI's CPU-only tests on macOS; native serving still requires Linux.
         result = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart=,stat=,command="],
                                 capture_output=True, text=True, timeout=3)
         line = result.stdout.strip()
@@ -65,6 +200,17 @@ def owned(record):
 
 
 def signal_owned(record, sig, group=False):
+    if os.name == "nt":
+        if not owned(record):
+            return False
+        pid = int(record["pid"])
+        if sig == signal.SIGTERM:
+            try:
+                os.kill(pid, signal.CTRL_BREAK_EVENT)
+                return True
+            except OSError:
+                return _win_terminate_pid(pid)
+        return _win_terminate_pid(pid)
     fd = None
     try:
         pid = record["pid"]
@@ -92,6 +238,28 @@ def signal_owned(record, sig, group=False):
 def exclusive(path, wait=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "nt":
+        with path.open("a+b") as stream:
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            while True:
+                stream.seek(0)
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if not wait:
+                        raise RuntimeError("another launcher operation is already running") from None
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        return
     with path.open("a") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -128,15 +296,23 @@ def health(cfg):
 
 
 def default_config(variant, setup):
-    example = {GSQ_VARIANT: "gsq-rco-iq2-xs", GSQ_UNCENSORED_VARIANT: "gsq-rco-iq2-xs-uncensored",
+    example = {GSQ_1214_UNCENSORED_VARIANT: "gsq-rco-iq2-xs-uncensored-1214",
+               GSQ_VARIANT: "gsq-rco-iq2-xs", GSQ_UNCENSORED_VARIANT: "gsq-rco-iq2-xs-uncensored",
                "UD-Q2_K_XL": "ud-q2-k-xl", "UD-IQ3_XXS": "ud-iq3-xxs"}[variant]
     cfg = read_json(ROOT / ("examples/rtxpro6000." + example + ".json"))
     data = Path(setup["data_dir"]).expanduser().absolute()
-    cfg.update(engine=str(Path(setup["build_dir"]).expanduser().absolute() / "strata-deepseek41-experimental"),
+    user_root = user_data_dir()
+    is_1214 = variant == GSQ_1214_UNCENSORED_VARIANT
+    draft_path = data / (variant if is_1214 else "shared") / Path(cfg["draft"]).name
+    mmproj_name = Path(cfg["mmproj"]).name if is_1214 else "mmproj-BF16.gguf"
+    mmproj_path = data / (variant if is_1214 else "shared") / mmproj_name
+    cfg.update(engine=str(Path(setup["build_dir"]).expanduser().absolute() / ENGINE_NAME),
                model=str(data / variant / Path(cfg["model"]).name),
-               draft=str(data / "shared" / Path(cfg["draft"]).name),
-               mmproj=str(data / "shared" / "mmproj-BF16.gguf"), tokenizer=str(data / "shared/tokenizer.json"),
-               runtime_dir=str(ROOT / "runtime" / example), log=str(ROOT / "runtime" / example / "engine.log"))
+               draft=str(draft_path),
+               mmproj=str(mmproj_path), tokenizer=str(data / "shared/tokenizer.json"),
+               runtime_dir=str(user_root / "runtime" / example), log=str(user_root / "runtime" / example / "engine.log"))
+    if not sys.platform.startswith("linux"):
+        cfg.setdefault("huge_pinned_memory", False)
     return cfg
 
 
@@ -192,23 +368,39 @@ def validate_config(cfg):
 
 class Manager:
     def __init__(self, config=None, overrides=None):
-        self.config = Path(config or ROOT / "config.local.json").expanduser().resolve()
+        self.config = Path(config or user_data_dir() / "config.local.json").expanduser().resolve()
         key = hashlib.sha256(str(self.config).encode()).hexdigest()[:16]
-        self.state_dir = ROOT / "runtime/launcher" / key
+        self.state_dir = user_data_dir() / "runtime/launcher" / key
         self.overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
         self.process = None
 
     @property
     def python(self):
-        return ROOT / ".venv/bin/python"
+        if os.name == "nt":
+            bundled = ROOT / "python/python.exe"
+            if bundled.is_file():
+                return bundled
+            root_venv = ROOT / ".venv/Scripts/python.exe"
+            if root_venv.is_file() or (ROOT.exists() and os.access(ROOT, os.W_OK)):
+                return root_venv
+            return user_data_dir() / ".venv/Scripts/python.exe"
+        root_venv = ROOT / ".venv/bin/python"
+        if root_venv.is_file() or (ROOT.exists() and os.access(ROOT, os.W_OK)):
+            return root_venv
+        return user_data_dir() / ".venv/bin/python"
 
     def setup(self):
-        return {**SETUP_DEFAULTS, **read_json(self.state_dir / "setup.json", {}), **self.overrides}
+        defaults = dict(SETUP_DEFAULTS,
+                        source=default_source(),
+                        data_dir=str(user_data_dir() / "models"),
+                        build_dir=default_build_dir(),
+                        cuda=default_cuda())
+        return {**defaults, **read_json(self.state_dir / "setup.json", {}), **self.overrides}
 
     def config_value(self, resolve=False):
         cfg = read_json(self.config)
         if cfg is None:
-            cfg = default_config(GSQ_VARIANT, self.setup())
+            cfg = default_config(default_variant(), self.setup())
         validate_config(cfg)
         if resolve:
             cfg = dict(cfg)
@@ -223,7 +415,8 @@ class Manager:
         cfg["vision"] = vision_enabled(cfg)
         has_key = bool(cfg.pop("api_key", ""))
         return dict(path=str(self.config), exists=self.config.is_file(), values=cfg, has_api_key=has_key,
-                    setup=self.setup(), variants=[*GSQ_VARIANTS, "UD-Q2_K_XL", "UD-IQ3_XXS"])
+                    setup=self.setup(), prebuilt=is_prebuilt_engine(cfg["engine"]),
+                    variants=[GSQ_1214_UNCENSORED_VARIANT, *GSQ_VARIANTS, "UD-Q2_K_XL", "UD-IQ3_XXS"])
 
     def job(self):
         job = read_json(self.state_dir / "job.json", {})
@@ -276,9 +469,11 @@ class Manager:
         for key in ("data_dir", "build_dir", "cuda", "ggml_dir"):
             if not isinstance(settings[key], str) or any(c in settings[key] for c in "\r\n\0"):
                 raise ValueError("invalid setup path: " + key)
-            if settings[key]:
+            if settings[key] and (key != "cuda" or os.sep in settings[key] or "/" in settings[key]):
                 settings[key] = str(Path(settings[key]).expanduser().absolute())
-        if not all(settings[k] for k in ("data_dir", "build_dir", "cuda")):
+        if not all(settings[k] for k in ("data_dir", "build_dir")):
+            raise ValueError("data_dir and build_dir cannot be empty")
+        if not settings["cuda"] and not is_prebuilt_engine(Path(settings["build_dir"]) / ENGINE_NAME):
             raise ValueError("data_dir, build_dir and cuda cannot be empty")
         with exclusive(self.state_dir / "operation.lock"):
             self.ensure_idle()
@@ -326,16 +521,20 @@ class Manager:
             group["needed_bytes"] += asset["download_bytes"]
         for group in groups.values():
             group["enough"] = group["free_bytes"] >= group["needed_bytes"] + (5 << 30 if group["needed_bytes"] else 0)
-        expected_engine = Path(settings["build_dir"]) / "strata-deepseek41-experimental"
+        expected_engine = Path(settings["build_dir"]) / ENGINE_NAME
+        prebuilt = is_prebuilt_engine(cfg["engine"])
+        need_build = not Path(cfg["engine"]).is_file() or (str(expected_engine) == cfg["engine"] and not prebuilt)
+        host_os = "Windows x64" if os.name == "nt" else "Linux x86-64"
+        huge_pages = cfg.get("huge_pinned_memory", sys.platform.startswith("linux"))
         return dict(ok=True, config=str(self.config), config_exists=self.config.is_file(), variant=cfg["variant"],
                     source=settings["source"], no_proxy=settings["no_proxy"], assets=assets,
                     download_bytes=sum(x["download_bytes"] for x in assets), disks=list(groups.values()),
-                    build=str(expected_engine) == cfg["engine"] or not Path(cfg["engine"]).is_file(),
+                    build=need_build, prebuilt=prebuilt,
                     engine=cfg["engine"], url=endpoint(cfg),
-                    profile="Linux x86-64 / CUDA 13.2 / " +
+                    profile=f"{host_os} / CUDA 13.2 / " +
                             ("dual L20 48GB; 8192 chunk, 40 blocks per device" if cfg.get("pipeline_peer", -1) >= 0 else
                              "RTX PRO 6000 96GB; 8192 chunk, 40 blocks") +
-                            (", 100% huge pages" if cfg.get("huge_pinned_memory", True) else ", ordinary pinned pages"),
+                            (", 100% huge pages" if huge_pages else ", ordinary pinned pages"),
                     note="Existing sizes are not SHA256 proof. Install verifies all assets; start verifies native-loader metadata.")
 
     def doctor(self, stage="run"):
@@ -344,19 +543,23 @@ class Manager:
         checks = []
         def check(name, passed, detail):
             checks.append(dict(name=name, ok=bool(passed), detail=detail))
-        check("platform", sys.platform.startswith("linux") and platform.machine() in ("x86_64", "AMD64"),
+        is_linux = sys.platform.startswith("linux")
+        is_win = sys.platform == "win32"
+        check("platform", (is_linux or is_win) and platform.machine().lower() in ("x86_64", "amd64"),
               platform.system() + " " + platform.machine())
         check("python", sys.version_info >= (3, 10), platform.python_version() + " (requires 3.10+)")
         if stage == "build":
-            for name, command in (("CMake", ["cmake", "--version"]), ("C++", ["c++", "--version"]),
+            cxx_cmd = ["cl"] if is_win else ["c++", "--version"]
+            for name, command in (("CMake", ["cmake", "--version"]), ("C++", cxx_cmd),
                                   ("Git", ["git", "--version"]), ("CUDA 13.2", [self.setup()["cuda"], "--version"])):
                 code, out, error = run_output(command)
-                supported = code == 0 and (name != "CUDA 13.2" or "release 13.2" in out)
+                combined = out or error
+                supported = code == 0 and (name != "CUDA 13.2" or "release 13.2" in combined)
                 if name == "CMake" and supported:
                     import re
                     version = re.search(r"version (\d+)\.(\d+)", out)
                     supported = bool(version and tuple(map(int, version.groups())) >= (3, 24))
-                check(name, supported, (out or error)[:500])
+                check(name, supported, combined[:500])
         else:
             cfg = self.config_value(resolve=True)
             code, out, error = run_output([str(self.python), "-c", "import numpy,jinja2,regex,PIL,requests,psutil"])
@@ -380,18 +583,32 @@ class Manager:
             if valid:
                 for row in selected:
                     gpu = [v.strip() for v in row]
-                    model, capability, minimum = ("L20", "8.9", 45000) if peer >= 0 else ("RTX PRO 6000", "12.0", 90000)
-                    check("GPU profile " + gpu[0], model in gpu[2] and gpu[6] == capability and float(gpu[3]) >= minimum, gpu[2])
-                    check("GPU available " + gpu[0], float(gpu[4]) >= minimum and float(gpu[5]) <= 10,
-                          f"{gpu[4]} MiB free, {gpu[5]}% busy")
+                    if peer >= 0:
+                        check("GPU profile " + gpu[0], "L20" in gpu[2] and gpu[6] == "8.9" and float(gpu[3]) >= 45000, gpu[2])
+                        check("GPU available " + gpu[0], float(gpu[4]) >= 45000 and float(gpu[5]) <= 10,
+                              f"{gpu[4]} MiB free, {gpu[5]}% busy")
+                    else:
+                        cc_ok = float(gpu[6]) >= 8.9
+                        vram_ok = float(gpu[3]) >= 24000
+                        note = "" if float(gpu[3]) >= 90000 else " (recommended: 96 GiB RTX PRO 6000)"
+                        check("GPU profile " + gpu[0], cc_ok and vram_ok, f"{gpu[2]} (CC {gpu[6]}, {gpu[3]} MiB){note}")
+                        min_free = 90000 if float(gpu[3]) >= 90000 else 20000
+                        check("GPU available " + gpu[0], float(gpu[4]) >= min_free and float(gpu[5]) <= 15,
+                              f"{gpu[4]} MiB free, {gpu[5]}% busy")
                 code, processes, error = run_output(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"])
                 check("no competing GPU workload", code == 0 and not any(r[1].strip() in processes for r in selected), processes or error or "none")
             try:
-                mem = {line.split(":")[0]: int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()}
-                check("available RAM", mem["MemAvailable"] >= 160 * 1024 * 1024,
-                      f"{mem['MemAvailable'] / 1048576:.1f} GiB available; starter requires at least 160 GiB")
-                cpus = os.sched_getaffinity(0)
-                check("CPU 8", 8 in cpus, "CPU 8 must be in the process affinity set")
+                if is_linux:
+                    mem = {line.split(":")[0]: int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()}
+                    check("available RAM", mem["MemAvailable"] >= 160 * 1024 * 1024,
+                          f"{mem['MemAvailable'] / 1048576:.1f} GiB available; starter requires at least 160 GiB")
+                    cpus = os.sched_getaffinity(0)
+                    check("CPU 8", 8 in cpus or (os.cpu_count() or 0) <= 8, "CPU 8 must be in the process affinity set")
+                else:
+                    avail = _win_available_ram_bytes()
+                    check("available RAM", avail >= 160 * (1 << 30),
+                          f"{avail / (1 << 30):.1f} GiB available; starter requires at least 160 GiB")
+                    check("CPU cores", (os.cpu_count() or 0) >= 4, f"{os.cpu_count()} logical CPUs")
             except (OSError, KeyError, AttributeError, ValueError) as error:
                 check("host resources", False, str(error))
             try:
@@ -400,8 +617,9 @@ class Manager:
                 check("config paths", True, str(self.config))
             except (OSError, ValueError) as error:
                 check("config paths", False, str(error))
+            huge_pages = cfg.get("huge_pinned_memory", is_linux)
             check("huge-page policy", True, "Native startup enforces 40 registered blocks per device; " +
-                  ("100% huge-page coverage" if cfg.get("huge_pinned_memory", True) else "ordinary pinned pages explicitly selected") +
+                  ("100% huge-page coverage" if huge_pages else "ordinary pinned pages explicitly selected") +
                   "; no system settings changed")
         return dict(ok=all(x["ok"] for x in checks), stage=stage, checks=checks)
 
@@ -415,10 +633,11 @@ class Manager:
             plan, cfg, settings = self.plan(), self.config_value(resolve=True), self.setup()
             if not all(d["enough"] for d in plan["disks"]):
                 raise RuntimeError("insufficient disk space; inspect plan for each destination filesystem")
-            expected = str(Path(settings["build_dir"]) / "strata-deepseek41-experimental")
+            expected = str(Path(settings["build_dir"]) / ENGINE_NAME)
             if plan["build"] and cfg["engine"] != expected:
                 raise ValueError("missing custom engine; build into build_dir or point engine at an existing executable")
-            check = self.doctor("build") if plan["build"] else dict(ok=sys.platform.startswith("linux") and sys.version_info >= (3, 10))
+            check = self.doctor("build") if plan["build"] else dict(
+                ok=(sys.platform.startswith("linux") or sys.platform == "win32") and sys.version_info >= (3, 10))
             if not check["ok"]:
                 raise RuntimeError("build requirements are not met: " + json.dumps(check))
             job = dict(state="running", pid=os.getpid(), identity=process_identity(os.getpid()), started=time.time())
@@ -435,9 +654,12 @@ class Manager:
                 subprocess.run(args, cwd=ROOT, env=env, check=True, stdout=sys.stderr, stderr=sys.stderr)
             try:
                 progress(phase="dependencies")
-                if not self.python.exists():
-                    command([sys.executable, "-m", "venv", str(self.python.parent.parent)], "virtualenv")
-                command([str(self.python), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], "dependencies")
+                deps_ready = (self.python.exists() and
+                              run_output([str(self.python), "-c", "import numpy,jinja2,regex,PIL,requests,psutil"])[0] == 0)
+                if not deps_ready:
+                    if not self.python.exists():
+                        command([sys.executable, "-m", "venv", str(self.python.parent.parent)], "virtualenv")
+                    command([str(self.python), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], "dependencies")
                 if plan["build"]:
                     args = ["cmake", "-S", str(ROOT), "-B", settings["build_dir"], "-DCMAKE_BUILD_TYPE=Release",
                             "-DSTRATA_ENABLE_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ("89" if cfg.get("pipeline_peer", -1) >= 0 else "120"),
@@ -476,7 +698,7 @@ class Manager:
             with (self.state_dir / "service.log").open("ab", buffering=0) as log:
                 proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_supervise", "--config", str(self.config),
                                          "--instance", instance, "--timeout", str(timeout)], cwd=ROOT, stdin=subprocess.DEVNULL,
-                                        stdout=log, stderr=log, start_new_session=True)
+                                        stdout=log, stderr=log, **_popen_detached_kwargs())
             # The supervisor fills in its own identity before launching the model. Do not overwrite its receipt.
             self.process = proc
             threading.Thread(target=proc.wait, daemon=True).start()
@@ -500,7 +722,10 @@ class Manager:
             record = state["supervisor"]
             if not owned(record):
                 raise RuntimeError("process identity changed; no signal sent")
-            signal_owned(record, signal.SIGTERM)
+            if os.name == "nt" and state.get("instance"):
+                private_json(self.state_dir / ("stop-" + state["instance"] + ".flag"), {"requested": time.time()})
+            else:
+                signal_owned(record, signal.SIGTERM)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = self.status()
@@ -538,7 +763,7 @@ class Manager:
             with (self.state_dir / "install.log").open("ab", buffering=0) as log:
                 proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch" if launch else "install",
                                          "--config", str(self.config), "--yes", "--json", "--wait-lock"], cwd=ROOT,
-                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, **_popen_detached_kwargs())
             # The child acquires operation.lock after this method returns.
             record = dict(state="queued", pid=proc.pid, identity=process_identity(proc.pid), started=time.time())
             with exclusive(self.state_dir / "queue.lock"):
@@ -558,12 +783,12 @@ class Manager:
         job = self.job()
         if job.get("state") not in ("running", "queued") or not owned(job):
             return dict(ok=True, message="no owned preparation job is running")
-        if os.getpgid(job["pid"]) != job["pid"]:
+        if os.name != "nt" and os.getpgid(job["pid"]) != job["pid"]:
             raise RuntimeError("preparation was started in another terminal; use Ctrl+C there")
         if not owned(job):
             raise RuntimeError("preparation process identity changed; no signal sent")
         private_json(self.state_dir / "cancelled.json", {k: job[k] for k in ("pid", "identity")})
-        signal_owned(job, signal.SIGTERM, group=True)
+        signal_owned(job, signal.SIGKILL if os.name == "nt" else signal.SIGTERM, group=os.name != "nt")
         return dict(ok=True, message="preparation cancelled; partial files and logs retained")
 
 
@@ -571,37 +796,48 @@ def supervise(manager, instance, timeout):
     worker, stop = None, threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_: stop.set())
     record = dict(state="starting", instance=instance, started=time.time(),
                   supervisor=dict(pid=os.getpid(), identity=process_identity(os.getpid())))
     state_path = manager.state_dir / "service.json"
     ready_path = manager.state_dir / ("ready-" + instance + ".json")
+    stop_flag = manager.state_dir / ("stop-" + instance + ".flag")
     locks = contextlib.ExitStack()
     def save(**values):
         record.update(values, updated=time.time())
         private_json(state_path, record)
     try:
         if sys.platform.startswith("linux"):
-            import ctypes
             # Reap the native child even if the Python frontend crashes before it can close it.
             if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
                 raise OSError("could not establish native child cleanup")
         cfg = manager.config_value(resolve=True)
         record["url"] = endpoint(cfg)
         locks.enter_context(exclusive(manager.state_dir / "running.lock"))
-        locks.enter_context(exclusive(ROOT / "runtime/launcher" / f"port-{cfg.get('port', 30011)}.lock"))
+        locks.enter_context(exclusive(user_data_dir() / "runtime/launcher" / f"port-{cfg.get('port', 30011)}.lock"))
         # This checks for another service before loading hundreds of GB. Never adopt or stop it.
         family = socket.AF_INET6 if ":" in cfg.get("host", "") else socket.AF_INET
         with socket.socket(family) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            elif os.name != "nt":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((cfg.get("host", "127.0.0.1"), cfg.get("port", 30011)))
         save()
         worker = subprocess.Popen([str(manager.python), "-u", str(ENTRY), "--config", str(manager.config),
                                    "--ready-file", str(ready_path)], cwd=ROOT, stdin=subprocess.DEVNULL,
-                                  start_new_session=True)
+                                  **_popen_detached_kwargs())
+        if os.name == "nt":
+            from serve import winjob
+            winjob.contain(worker)
         worker_record = dict(pid=worker.pid, identity=process_identity(worker.pid))
         save(worker=worker_record)
         deadline = time.monotonic() + timeout
-        while not stop.wait(.5):
+        while not stop.wait(.25):
+            if stop_flag.exists():
+                stop.set()
+                break
             code = worker.poll()
             if code is not None:
                 raise RuntimeError(f"service process exited with code {code}")
@@ -618,16 +854,29 @@ def supervise(manager, instance, timeout):
     finally:
         if worker is not None and worker.poll() is None:
             # First let the Python frontend close the native engine and its cache normally.
-            worker.terminate()
-            try:
-                worker.wait(timeout=45)
-            except subprocess.TimeoutExpired:
-                signal_owned(record["worker"], signal.SIGTERM, group=True)
+            if os.name == "nt":
+                with contextlib.suppress(OSError):
+                    os.kill(worker.pid, signal.CTRL_BREAK_EVENT)
                 try:
                     worker.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    signal_owned(record["worker"], signal.SIGKILL, group=True)
-                    worker.wait(timeout=10)
+                    worker.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        worker.wait(timeout=15)
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.wait(timeout=10)
+            else:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    signal_owned(record["worker"], signal.SIGTERM, group=True)
+                    try:
+                        worker.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        signal_owned(record["worker"], signal.SIGKILL, group=True)
+                        worker.wait(timeout=10)
         if sys.platform.startswith("linux"):
             children_path = Path(f"/proc/self/task/{os.getpid()}/children")
             # These are only our adopted descendants; never enumerate or signal by process name.
@@ -647,6 +896,8 @@ def supervise(manager, instance, timeout):
             save(state="stopped", stopped_at=time.time(), exit_code=worker.returncode if worker else None)
         if ready_path.exists():
             ready_path.unlink()
+        if stop_flag.exists():
+            stop_flag.unlink()
         locks.close()
 
 
@@ -655,7 +906,7 @@ def parser():
     commands = result.add_subparsers(dest="command", required=True)
     for name in ("plan", "configure", "install", "launch", "start", "stop", "cancel", "status", "doctor", "logs", "gui", "_supervise"):
         p = commands.add_parser(name, help=argparse.SUPPRESS if name == "_supervise" else name)
-        p.add_argument("--config", type=Path, default=ROOT / "config.local.json")
+        p.add_argument("--config", type=Path, default=None)
         p.add_argument("--json", action="store_true", help="machine-readable result; progress goes to stderr")
         if name in ("plan", "configure", "install", "launch", "gui"):
             p.add_argument("--source", choices=SOURCES)

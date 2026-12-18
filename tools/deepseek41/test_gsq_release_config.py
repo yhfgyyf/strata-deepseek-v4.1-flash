@@ -158,6 +158,36 @@ class GsqReleaseConfigTests(unittest.TestCase):
         self.assertEqual(hash_proof.GSQ_RCO_SHA256, native[:5])
         self.assertEqual(hash_proof.GSQ_PLE_SHA256, native[5:11])
         self.assertEqual([hash_proof.GSQ_UNCENSORED_SHARD4_SHA256, startup_assets.GSQ_VISION_BIAS_SHA256], native[11:])
+        header1214 = root / "include/strata/models/deepseek41/gsq_rco_1214_digests.hpp"
+        native1214 = re.findall(r'"([0-9a-f]{64})"', header1214.read_text())
+        self.assertEqual(hash_proof.GSQ_1214_UNCENSORED_SHA256, native1214[:7])
+        self.assertEqual([hash_proof.SIDECARS_1214["draft"], hash_proof.SIDECARS_1214["vision"]], native1214[7:])
+
+    def test_1214_uncensored_seven_shard_config_and_proof(self):
+        files = []
+        for i in range(1, 8):
+            path = self.root / f"DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-{i:05d}-of-00007.gguf"
+            path.write_bytes(b"1214 shard " + bytes([i]))
+            files.append(path)
+        cfg_in = dict(engine="asset", draft="asset", tokenizer="asset", mmproj="asset",
+                      variant="GSQ-RCO-IQ2_XS-1214-Uncensored", model=files[0].name,
+                      runtime_dir="runtime/gsq1214")
+        p = self.root / "config1214.json"
+        p.write_text(json.dumps(cfg_in))
+        cfg = load_config(p)
+        self.assertEqual(cfg["hot_bytes"], "auto")
+        self.assertTrue(cfg["vision"])
+        self.assertTrue(cfg["costs"].endswith("dspark-costs-rtxpro6000-1214.txt"))
+        digests = [hashlib.sha256(f.read_bytes()).hexdigest() for f in files]
+        fixture_digest = hashlib.sha256(b"fixture").hexdigest()
+        with patch.object(hash_proof, "GSQ_1214_UNCENSORED_SHA256", digests), \
+                patch.object(hash_proof, "SIDECARS_1214", {"draft": fixture_digest, "vision": fixture_digest}), \
+                patch.object(startup_assets, "TOKENIZER_SHA256", fixture_digest):
+            startup_assets.prepare(cfg)
+            proof = Path(cfg["integrity"])
+            self.assertIn("main.7 " + digests[6], proof.read_text())
+            with patch.object(hash_proof, "verify", side_effect=AssertionError("unnecessary full rehash")):
+                startup_assets.prepare(cfg)
 
     def test_uncensored_proof_uses_exact_fourth_shard_and_preserves_original(self):
         paths = {"main": self.files[0]}

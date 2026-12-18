@@ -14,6 +14,7 @@ import threading
 import time
 
 from serve.server import EngineDied, EngineSilent
+from serve import winjob
 
 
 TIMING_FIELDS = (
@@ -158,8 +159,12 @@ class DeepSeekEngine:
         self.log_start = Path(self.log_path).stat().st_size if Path(self.log_path).exists() else 0
         try:
             self._log = open(self.log_path, "ab", buffering=0)
-            self.proc = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=self._log, text=True, bufsize=1)
+            popen_kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self._log, text=True, bufsize=1)
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            self.proc = subprocess.Popen(list(command), **popen_kwargs)
+            winjob.contain(self.proc)
             self._reader = threading.Thread(target=self._read, daemon=True)
             self._reader.start()
             ready = self._ready.get(timeout=ready_timeout)

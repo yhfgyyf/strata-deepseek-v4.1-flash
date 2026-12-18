@@ -5,13 +5,16 @@
 #include "strata/models/deepseek41/kernels.hpp"
 #include "strata/models/deepseek41/runtime.hpp"
 #include "strata/models/deepseek41/indexer.hpp"
+#include "strata/models/deepseek41/gsq_rco_1214_digests.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#ifdef __linux__
 #include <sched.h>
+#endif
 
 namespace d = strata::models::deepseek41;
 namespace strata::models::deepseek41 { int serve(Runtime&, const RuntimeOptions&); }
@@ -29,9 +32,12 @@ int main(int argc, char** argv) {
         const std::string vision = std::string(argv[3]) == "-" ? "" : argv[3];
         d::RuntimeOptions o;
         o.integrity_file = argv[4];
-        o.draft_sha256 = iq ? "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a" :
-                             "9269e73cbd04c493d2510d3513da85429441949f6f10ed8130392ae0de2a949b";
-        if (iq) o.vision_sha256 = "9a1ef7c40d0d702c7ed8c5f863f60abae64091387ba3fce0ad19ce9beeda3bf9";
+        const bool is_1214 = model.find("1214") != std::string::npos || std::string(argv[2]).find("1214") != std::string::npos;
+        o.draft_sha256 = is_1214 ? d::gsq_rco_1214_dspark_sha256 :
+                         iq ? "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a" :
+                              "9269e73cbd04c493d2510d3513da85429441949f6f10ed8130392ae0de2a949b";
+        if (is_1214) o.vision_sha256 = d::gsq_rco_1214_vision_sha256;
+        else if (iq) o.vision_sha256 = "9a1ef7c40d0d702c7ed8c5f863f60abae64091387ba3fce0ad19ce9beeda3bf9";
         o.draft_input_vocab = argv[8];
         o.draft_vocab = argv[9];
         o.dspark = true; o.context = 1048576; o.chunk = 8192; o.slots = 1;
@@ -66,7 +72,12 @@ int main(int argc, char** argv) {
         }
         o.compact_logits = true; o.compact_workspace = true; o.dense_q8 = true; o.dense_q8_1 = true;
         o.expert_gu_mode = 2; o.decode_graph = true; o.decode_raw_cache = true;
-        o.pinned_experts = true; o.prefill_expert_lookahead = true; o.huge_pinned_memory = true;
+        o.pinned_experts = true; o.prefill_expert_lookahead = true;
+#ifdef __linux__
+        o.huge_pinned_memory = true;
+#else
+        o.huge_pinned_memory = false;
+#endif
         if(const char* peer=std::getenv("STRATA_DS41_PIPELINE_PEER")){
             const std::string value=peer;size_t used=0;o.pipeline_peer=std::stoi(value,&used);
             if(used!=value.size()||o.pipeline_peer< -1)throw std::invalid_argument("pipeline peer device");
@@ -106,7 +117,11 @@ int main(int argc, char** argv) {
         for (double& value : o.dspark_verify_cost_ms)
             if (!(costs >> value) || value <= 0) throw std::runtime_error("verify costs");
         strata::kernels::cpu::deepseek41_down_fusion_set_enabled(true);
+#ifdef _WIN32
+        _putenv_s("STRATA_DS41_MAIN_MOE_FUSION", "2");
+#else
         setenv("STRATA_DS41_MAIN_MOE_FUSION", "2", 1);
+#endif
         d::scores_fast_set_enabled(true); d::expert_dequant_fast_set_enabled(true);
         d::expert_mixed_fast_set_enabled(iq);
         d::expert_mixed_short_set_enabled(iq);
@@ -157,9 +172,14 @@ int main(int argc, char** argv) {
         auto* runtime = new d::Runtime(model, o,
             argv[2], vision);
         // Preserve C37 request placement after runtime workers exist.
-        cpu_set_t request_cpu; CPU_ZERO(&request_cpu); CPU_SET(8, &request_cpu);
-        if (sched_setaffinity(0, sizeof(request_cpu), &request_cpu))
-            throw std::runtime_error("pin request/control thread CPU8");
+#ifdef __linux__
+        cpu_set_t allowed_cpus; CPU_ZERO(&allowed_cpus);
+        if (sched_getaffinity(0, sizeof(allowed_cpus), &allowed_cpus) == 0 && CPU_ISSET(8, &allowed_cpus)) {
+            cpu_set_t request_cpu; CPU_ZERO(&request_cpu); CPU_SET(8, &request_cpu);
+            if (sched_setaffinity(0, sizeof(request_cpu), &request_cpu))
+                throw std::runtime_error("pin request/control thread CPU8");
+        }
+#endif
         using Access = d::PrefetchBlockBenchmark;
         o.hot_front = Access::rt(*runtime).options.hot_front;
         const unsigned huge_minimum = o.huge_pinned_memory?d::block_huge_min_percent():0;

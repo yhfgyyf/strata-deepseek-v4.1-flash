@@ -9,11 +9,13 @@ from tools.deepseek41 import hash_proof
 
 GSQ_VARIANT = "GSQ-RCO-IQ2_XS"
 GSQ_UNCENSORED_VARIANT = "GSQ-RCO-IQ2_XS-Uncensored"
+GSQ_1214_UNCENSORED_VARIANT = "GSQ-RCO-IQ2_XS-1214-Uncensored"
 GSQ_VARIANTS = (GSQ_VARIANT, GSQ_UNCENSORED_VARIANT)
 GSQ_VISION_BIAS = "exp_probs_b_vl.f32"
 GSQ_VISION_BIAS_SHA256 = "710b11267b4db392d1fdb558f36ba8e0e91a91f4e8180c953c912e18eacf843d"
 VARIANTS = {"UD-IQ3_XXS": 67636039680, "UD-Q2_K_XL": 68664950784,
-            GSQ_VARIANT: "auto", GSQ_UNCENSORED_VARIANT: "auto"}
+            GSQ_VARIANT: "auto", GSQ_UNCENSORED_VARIANT: "auto",
+            GSQ_1214_UNCENSORED_VARIANT: "auto"}
 TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
 
 
@@ -40,7 +42,7 @@ def starter_profile():
 
 def proof_matches(path, approved):
     try:
-        lines = path.read_text().splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
         expected = ["STRATA_DSV41_SHA256_V1"] + [
             " ".join([kind, digest, *(str(x) for x in hash_proof.identity(asset))])
             for kind, asset, digest in approved]
@@ -61,7 +63,7 @@ def write_metadata(path, content):
 
 
 def gsq_launch_proof(cfg):
-    lines = Path(cfg["integrity"]).read_text().splitlines()
+    lines = Path(cfg["integrity"]).read_text(encoding="utf-8").splitlines()
     fourth = [row[1:] for row in map(str.split, lines) if row[:1] == ["main.4"]]
     expected = (hash_proof.GSQ_PLE_SHA256[3] if gsq_ple_model(cfg) else
                 hash_proof.GSQ_UNCENSORED_SHARD4_SHA256 if cfg["variant"] == GSQ_UNCENSORED_VARIANT
@@ -108,14 +110,17 @@ def prepare(cfg):
         q2 = cfg["variant"] == "UD-Q2_K_XL"
         gsq = cfg["variant"] in GSQ_VARIANTS
         uncensored = cfg["variant"] == GSQ_UNCENSORED_VARIANT
-        approved = hash_proof.approved_files(paths, q2, sidecars_1017=True, main_gsq_rco=gsq,
-                                            main_gsq_rco_uncensored=uncensored)
+        gsq_1214 = cfg["variant"] == GSQ_1214_UNCENSORED_VARIANT
+        approved = hash_proof.approved_files(paths, q2, sidecars_1017=not gsq_1214, main_gsq_rco=gsq,
+                                            main_gsq_rco_uncensored=uncensored,
+                                            main_gsq_rco_1214_uncensored=gsq_1214)
         output = Path(cfg["integrity"])
         if not proof_matches(output, approved):
             output.parent.mkdir(parents=True, exist_ok=True)
             print("Verifying all GGUF files with full SHA-256. The first launch can take several minutes.", flush=True)
-            hash_proof.verify(paths, output, q2, sidecars_1017=True, main_gsq_rco=gsq,
-                              main_gsq_rco_uncensored=uncensored)
+            hash_proof.verify(paths, output, q2, sidecars_1017=not gsq_1214, main_gsq_rco=gsq,
+                              main_gsq_rco_uncensored=uncensored,
+                              main_gsq_rco_1214_uncensored=gsq_1214)
     if cfg.get("variant") in GSQ_VARIANTS:
         return gsq_launch_proof(cfg)
     return cfg.get("integrity")

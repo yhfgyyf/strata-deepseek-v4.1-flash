@@ -2,6 +2,7 @@
 #include "strata/models/deepseek41/iq3xxs_digests.hpp"
 #include "strata/models/deepseek41/q2k_xl_digests.hpp"
 #include "strata/models/deepseek41/gsq_rco_1017_digests.hpp"
+#include "strata/models/deepseek41/gsq_rco_1214_digests.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include <array>
 #include <cstdint>
@@ -9,15 +10,62 @@
 #include <filesystem>
 #include <stdexcept>
 #include <sstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 namespace strata::models::deepseek41 {
 namespace {
-void require_file(const std::string& proof,const std::string& kind,const std::string& path,const std::string& expected,
-                  const std::string& alternative = {}) {
-    if (expected.empty() || path.empty() || proof.empty()) throw std::invalid_argument("DeepSeek full-hash proof is required");
+struct FileIdentity {
+    std::array<uint64_t, 5> primary{};
+    uint64_t alt_changed = 0;
+    bool has_alt_changed = false;
+};
+
+#ifdef _WIN32
+uint64_t filetime_to_unix_ns(uint64_t ft) {
+    constexpr uint64_t epoch_diff = 116444736000000000ULL;
+    return ft >= epoch_diff ? (ft - epoch_diff) * 100ULL : 0ULL;
+}
+
+FileIdentity stat_identity(const std::string& path) {
+    if (path.empty()) throw std::runtime_error("DeepSeek weight file is missing or not regular: " + path);
+    const auto wpath = std::filesystem::path(path).wstring();
+    HANDLE h = CreateFileW(wpath.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("DeepSeek weight file is not regular: " + path);
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(h, &info);
+    FILE_BASIC_INFO basic{};
+    const BOOL ok_basic = GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic));
+    CloseHandle(h);
+    if (!ok || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        throw std::runtime_error("DeepSeek weight file is not regular: " + path);
+    const uint64_t ino = (uint64_t(info.nFileIndexHigh) << 32) | uint64_t(info.nFileIndexLow);
+    const uint64_t size = (uint64_t(info.nFileSizeHigh) << 32) | uint64_t(info.nFileSizeLow);
+    const uint64_t mtime = (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(info.ftLastWriteTime.dwLowDateTime);
+    const uint64_t ctime = (uint64_t(info.ftCreationTime.dwHighDateTime) << 32) | uint64_t(info.ftCreationTime.dwLowDateTime);
+    FileIdentity out;
+    out.primary = {uint64_t(info.dwVolumeSerialNumber), ino, size,
+                   filetime_to_unix_ns(mtime), filetime_to_unix_ns(ctime)};
+    if (ok_basic && basic.ChangeTime.QuadPart > 0) {
+        out.alt_changed = filetime_to_unix_ns(uint64_t(basic.ChangeTime.QuadPart));
+        out.has_alt_changed = true;
+    }
+    return out;
+}
+#else
+FileIdentity stat_identity(const std::string& path) {
     struct stat state{};
-    if (stat(path.c_str(), &state) || !S_ISREG(state.st_mode)) throw std::runtime_error("DeepSeek weight file is not regular");
+    if (path.empty() || stat(path.c_str(), &state) || !S_ISREG(state.st_mode))
+        throw std::runtime_error("DeepSeek weight file is not regular");
 #ifdef __APPLE__
     const uint64_t modified = uint64_t(state.st_mtimespec.tv_sec) * 1000000000 + state.st_mtimespec.tv_nsec;
     const uint64_t changed = uint64_t(state.st_ctimespec.tv_sec) * 1000000000 + state.st_ctimespec.tv_nsec;
@@ -25,17 +73,37 @@ void require_file(const std::string& proof,const std::string& kind,const std::st
     const uint64_t modified = uint64_t(state.st_mtim.tv_sec) * 1000000000 + state.st_mtim.tv_nsec;
     const uint64_t changed = uint64_t(state.st_ctim.tv_sec) * 1000000000 + state.st_ctim.tv_nsec;
 #endif
-    const std::array<uint64_t, 5> actual{uint64_t(state.st_dev), uint64_t(state.st_ino), uint64_t(state.st_size), modified, changed};
+    FileIdentity out;
+    out.primary = {uint64_t(state.st_dev), uint64_t(state.st_ino), uint64_t(state.st_size), modified, changed};
+    return out;
+}
+#endif
+
+bool identity_matches(const std::array<uint64_t, 5>& recorded, const FileIdentity& actual) {
+    if (recorded == actual.primary) return true;
+    if (actual.has_alt_changed) {
+        auto alt = actual.primary;
+        alt[4] = actual.alt_changed;
+        if (recorded == alt) return true;
+    }
+    return false;
+}
+
+void require_file(const std::string& proof,const std::string& kind,const std::string& path,const std::string& expected,
+                  const std::string& alternative = {}) {
+    if (expected.empty() || path.empty() || proof.empty()) throw std::invalid_argument("DeepSeek full-hash proof is required");
+    const FileIdentity actual = stat_identity(path);
     std::ifstream input(proof);
     std::string header;
     std::getline(input, header);
+    if (!header.empty() && header.back() == '\r') header.pop_back();
     if (header != "STRATA_DSV41_SHA256_V1") throw std::runtime_error("DeepSeek full-hash proof header is missing");
     std::string name, hash;
     std::array<uint64_t, 5> identity{};
     bool found = false;
     while (input >> name >> hash >> identity[0] >> identity[1] >> identity[2] >> identity[3] >> identity[4]) {
         if (name != kind) continue;
-        if (found || (hash != expected && hash != alternative) || identity != actual)
+        if (found || (hash != expected && hash != alternative) || !identity_matches(identity, actual))
             throw std::runtime_error("DeepSeek " + kind + " full-hash proof is stale or does not match the approved weights");
         found = true;
     }
@@ -44,9 +112,7 @@ void require_file(const std::string& proof,const std::string& kind,const std::st
 }
 void require_integrity(const std::string& proof, const std::string& kind, const std::string& path, const std::string& expected_override) {
     if (proof == "-" || proof == "none") {
-        struct stat state{};
-        if (path.empty() || stat(path.c_str(), &state) || !S_ISREG(state.st_mode))
-            throw std::runtime_error("DeepSeek weight file is missing or not regular: " + path);
+        (void)stat_identity(path);
         return;
     }
     if (kind == "vision_bias") {
@@ -87,6 +153,7 @@ void require_integrity(const std::string& proof, const std::string& kind, const 
                 if(family)throw std::runtime_error("DeepSeek duplicate main.2 proof");
                 if(hash==iq3xxs_sha256[1])family=&iq3xxs_sha256;
                 else if(hash==q2k_xl_sha256[1])family=&q2k_xl_sha256;
+                else if(hash==gsq_rco_1214_uncensored_sha256[1])family=&gsq_rco_1214_uncensored_sha256;
                 else throw std::runtime_error("DeepSeek unapproved main checkpoint family");
             }
             if(!family)throw std::runtime_error("DeepSeek main checkpoint family proof is missing");

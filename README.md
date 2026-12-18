@@ -11,6 +11,7 @@
 
 ## 更新日志
 
+- **2026-12-19**：新增 **Ubuntu 一键安装包**（`.deb` 与便携 `.tar.gz`）和 **Windows x64 一键安装包**（`setup.exe` 与便携 `.zip`），预置 SM89/SM120 原生 CUDA 引擎及 CUDA 13.2 运行时库（Windows 版额外内嵌 Python 环境），通过 Strata 图形界面（`http://127.0.0.1:30010`）一键启动服务并在缺少本地权重时自动断点下载＋校验 SHA-256（新增 `GSQ-RCO-IQ2_XS-1214-Uncensored` 清单与完整性验证）；完成第 3 轮推理与采样优化（非贪心 Draft/Target Top-64 与 Markov 采样链迁移回 GPU、为 `temperature > 0` 重新启用 DSpark 自适应验证裁剪、推理循环检测与恢复；默认采样温度 `1.0`）。同机单卡 RTX PRO 6000 实测 1214 Uncensored（LongSWE 16,180 输入／512 输出，chunk 8192，100% 2 MiB 大页）：**冷启 prefill `3,740 → 2,557 ms`（1.46×），热态 prefill `1,983 → 1,893 ms`（8,547 tokens/s），热态 decode `164.12 → 183.74 tokens/s`（随机采样）/ `169.11 tokens/s`（贪心）**。
 - **2026-12-16**：新增 **DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF**（7 分片 GSQ-PLE 布局与 BF16 DSpark）支持，并进一步加速单卡 RTX PRO 6000 prefill／decode。路由 MoE 新增 `Q3_K` 融合 BF16 张量核 prefill kernel（4-stage 宽加载、零 bank-conflict 写回，融合阈值降至 128）及 decode `Q3_K` warp-specialized TMA＋BF16 HMMA 分组核（含 128-token `tail_replay` 分组路径）；prefill 启用零额外显存分配的双 chunk 层优先编码（encoder 层跨 chunk 共享冷专家上传，prefill H2D 降低约 45%）、双路 BF16 残差、3-stage `cp.async` SMEM 协作 `hc_project`、逆向 RoPE 直出 BF16 对接 `attn_output_a`、F32 GEMM 启用 TF32 张量核并消除 indexer SMEM bank conflict；decode 启用文本模式视觉延迟加载、1214 BF16 草稿稠密投影启动转 Q8_0＋INT8 DP4A 路径（消除 ≤8 行 64 行补零反量化）、2-hit 原始专家缓存准入（常驻专家增至 6,571–6,581）、代数 `PRMT` BF16 `Q5_K` LM/Draft Head 张量核、`hc_pre+rms_q8` 融合、精简前缀事务快照与 CUDA Graph 分段扩展（`mask=3`，含 `attn_kv`），并新增 1214 校准成本表 `data/dspark-costs-rtxpro6000-1214.txt`。同机单卡 RTX PRO 6000 实测 DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF（LongSWE 16,180 输入／512 输出，chunk 8192，100% 2 MiB 大页，无 profiler）：**prefill 从 4,763 提升至 8,198–8,234 tokens/s（1,965–1,974 ms，1.72×）**，**decode 稳态从 96.4 提升至 156.7–165.0 tokens/s（首轮冷启动 59.4 → 129.5–131.3 tokens/s，草稿每步 2.36 → 1.86 ms）**。双 L20 配置不变。
 - **2026-11-26**：单卡 RTX PRO 6000 草稿模型提速，输出逐位不变。草稿 q_b／output A／output B 投影保持 Q8_0 存储，在寄存器内舍入为 BF16（与原 BF16 展开取值相同，草稿显存减少约 330 MB），每个 warp 计算两行、共享激活读取；草稿 MoE gate/up 按两半列暂存，共享内存减半；草稿 chain 步改为每行一个线程，规约顺序不变。草稿每步 2.34 → 2.00 ms；LongSWE 同进程对比，生成 token 与接受率完全一致。双 L20 配置不变。
 - **2026-11-25**：单卡 RTX PRO 6000 prefill／decode 提速。prefill routed MoE 改为 BF16 张量核融合 kernel：权重在共享内存中按 BF16 cuBLAS 路径完全相同的方式反量化，与该路径只差累加顺序（LongSWE prefill logits 与 cuBLAS 路径的 KL 从 int8 融合 kernel 的 5.6e-2 降到 2.6e-3）；Q5_K 共享专家 down 投影与 q_b 默认使用张量核；RMSNorm＋Q8_1 量化、RoPE＋BF16 舍入融合；route id 回传改到旁路 stream；Engram 支持多盘镜像并行读取，cuBLAS 在启动时预热。LongSWE 16,180 输入：prefill 7,430–7,999 tokens/s，decode 后续请求均值约 197 tokens/s（峰值 244）。双 L20 配置不变。
@@ -41,6 +42,7 @@
 
 | 主模型 | Hugging Face | ModelScope（魔搭） | 启动配置 |
 |---|---|---|---|
+| **GSQ-RCO-IQ2_XS-1214-Uncensored** | [AtomicChat 1214 IQ2_XS (7 分片 PLE)](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/e16033bb865f15aa492b7ab4a8d97c23ed5d88a3) | — | [rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json](examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json) |
 | **GSQ-RCO-IQ2_XS** | [GSQ-RCO-IQ2_XS＋IQ4_NL Engram](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/tree/cb02422c900df489cea5833e8a92171224059b3c) | [GSQ-RCO-IQ2_XS＋IQ4_NL Engram](https://www.modelscope.cn/models/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) | [rtxpro6000.gsq-rco-iq2-xs.json](examples/rtxpro6000.gsq-rco-iq2-xs.json) |
 | **GSQ-RCO-IQ2_XS-Uncensored** | [AtomicChat IQ2_XS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF/tree/b8bca19979431f96126ceac8cbe0ee7160a28f8a) | — | [rtxpro6000.gsq-rco-iq2-xs-uncensored.json](examples/rtxpro6000.gsq-rco-iq2-xs-uncensored.json) |
 | **UD-IQ3_XXS** | [UD-IQ3_XXS 目录](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ3_XXS) | [文件列表，选择 UD-IQ3_XXS](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files) | [rtxpro6000.ud-iq3-xxs.json](examples/rtxpro6000.ud-iq3-xxs.json) |
@@ -100,7 +102,18 @@
 
 ## 构建与启动
 
-以下单卡入口的测试目标为 Linux x86-64、Python 3.10+、C++20、CMake 3.24+、CUDA 13.2 / SM120；indexer 与 CAKE 对象使用 SM120a。需事先准备 CUDA 和大页运行环境，脚本不会修改系统设置。
+### 一键安装包（Ubuntu / Windows）
+
+可直接在 [GitHub Releases](https://github.com/yhfgyyf/strata-deepseek-v4.1-flash/releases) 下载预编译安装包（内置 SM89/SM120 原生 CUDA 引擎与 CUDA 13.2 运行时库，无需自行编译或安装 CUDA Toolkit，仅需 NVIDIA 显卡驱动）：
+
+- **Ubuntu / Debian (x86-64)**：下载 `.deb` 执行 `sudo apt install ./strata-deepseek-v4.1-flash_*_amd64.deb`（或解压便携 `.tar.gz` 运行 `./install-ubuntu.sh`），从应用菜单打开 **Strata DeepSeek V4.1 Flash** 或终端运行 `strata-deepseek41`。
+- **Windows (x64)**：下载 `Strata-DeepSeek-V4.1-Flash-*-win64-setup.exe` 双击安装（已内嵌 Python 运行环境，或解压便携 `.zip` 双击 `Strata-GUI.bat`），安装完成自动打开 Strata 图形界面。
+
+浏览器打开 **http://127.0.0.1:30010** 后，选择模型（默认 `GSQ-RCO-IQ2_XS-1214-Uncensored`）与存储目录，点击 **Save configuration** → **Set up and start**，缺少模型文件时会自动断点续传并校验 SHA-256，完成后即可启动服务并点击 **Open chat ↗**。
+
+### 从源码构建
+
+以下单卡源码入口的测试目标为 Linux x86-64、Python 3.10+、C++20、CMake 3.24+、CUDA 13.2 / SM120；indexer 与 CAKE 对象使用 SM120a。需事先准备 CUDA 和大页运行环境，脚本不会修改系统设置。
 
 ```bash
 git clone https://github.com/yhfgyyf/strata-deepseek-v4.1-flash.git

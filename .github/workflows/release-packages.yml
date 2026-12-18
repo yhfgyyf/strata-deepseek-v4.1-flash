@@ -1,0 +1,150 @@
+name: Build Windows Installer Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. 0.4.1-r3)"
+        required: true
+        default: "0.4.1-r3"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Determine package version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}"
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Free runner disk space
+        shell: pwsh
+        run: |
+          # Remove large unused SDKs so CUDA 13.2 + build + Inno Setup staging have plenty of room.
+          foreach ($dir in @("C:\Android", "C:\Program Files\dotnet", "C:\ProgramData\chocolatey", "C:\hostedtoolcache\windows\CodeQL")) {
+            if (Test-Path $dir) {
+              Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive C
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Windows Python launcher & config unit tests
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          python -m unittest tools/deepseek41/test_launcher.py tools/deepseek41/test_release_config.py tools/deepseek41/test_gsq_release_config.py serve/test_deepseek41.py -v
+
+      - name: Install CUDA Toolkit 13.2
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: "13.2.0"
+
+      - name: Setup MSVC 2022 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Verify build tools
+        shell: pwsh
+        run: |
+          nvcc --version
+          cmake --version
+          ninja --version
+          cl
+          Get-PSDrive C
+
+      - name: Configure CMake (Windows x64 CUDA SM89+SM120 portable)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_PORTABLE=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="89;120" `
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared `
+            -DSTRATA_BUILD_TESTS=OFF `
+            -DSTRATA_BUILD_DEEPSEEK41_TESTS=ON
+
+      - name: Build Windows DeepSeek-V4.1-Flash binaries and CPU tests
+        shell: pwsh
+        run: |
+          cmake --build build-win --parallel 4 --target `
+            strata-deepseek41-experimental `
+            strata-deepseek41 `
+            strata-deepseek41-inspect `
+            deepseek41_integrity_test `
+            deepseek41_sampling_test `
+            deepseek41_contract_test `
+            deepseek41_residency_test `
+            deepseek41_prefill_chunk_test
+
+      - name: Run Windows C++ CPU unit tests
+        shell: pwsh
+        run: |
+          foreach ($t in @("deepseek41_integrity_test.exe", "deepseek41_sampling_test.exe", "deepseek41_contract_test.exe", "deepseek41_residency_test.exe", "deepseek41_prefill_chunk_test.exe")) {
+            Write-Host "Running $t..."
+            & ".\build-win\$t"
+            if ($LASTEXITCODE -ne 0) { throw "$t failed with exit code $LASTEXITCODE" }
+          }
+
+      - name: Package Windows one-click installer (.exe) and portable (.zip)
+        shell: pwsh
+        run: |
+          .\packaging\windows\stage_windows_package.ps1 `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -BuildDir ".\build-win" `
+            -OutDir ".\dist-win"
+
+      - name: Verify staged Windows GUI binary & embedded Python
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          Get-ChildItem .\dist-win | Format-Table Name, Length
+          Expand-Archive -Path ".\dist-win\Strata-DeepSeek-V4.1-Flash-${{ steps.ver.outputs.version }}-win64-portable.zip" -DestinationPath ".\verify-win" -Force
+          $app = Get-ChildItem .\verify-win -Directory | Select-Object -First 1
+          $env:PATH = "$($app.FullName)\bin;$env:PATH"
+          & "$($app.FullName)\bin\strata-deepseek41-experimental.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "strata-deepseek41-experimental.exe --help failed" }
+          $env:STRATA_PREBUILT = "1"
+          $env:STRATA_DEFAULT_VARIANT = "GSQ-RCO-IQ2_XS-1214-Uncensored"
+          $env:STRATA_DEFAULT_SOURCE = "huggingface"
+          $env:STRATA_USER_DATA_DIR = "$PWD\verify-user-data"
+          & "$($app.FullName)\python\python.exe" "$($app.FullName)\tools\deepseek41\launcher.py" plan --json
+          if ($LASTEXITCODE -ne 0) { throw "launcher.py plan failed" }
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-deepseek41-windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist-win/Strata-DeepSeek-V4.1-Flash-*-win64-setup.exe
+            dist-win/Strata-DeepSeek-V4.1-Flash-*-win64-portable.zip
+          retention-days: 14

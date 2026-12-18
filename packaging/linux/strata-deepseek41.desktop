@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Strata DeepSeek V4.1 Flash
+GenericName=Local LLM Inference Manager
+Comment=Launch Strata GUI to manage DeepSeek-V4.1-Flash and automatically download models
+Exec=/usr/bin/strata-deepseek41 gui
+Icon=strata-deepseek41
+Terminal=false
+Categories=Development;Science;Utility;
+StartupNotify=true

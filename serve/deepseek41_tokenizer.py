@@ -34,7 +34,7 @@ class SplitSequence:
 
 class DeepSeekTokenizer(Tokenizer):
     def __init__(self, path):
-        data = json.loads(Path(path).read_text())
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
         model = data["model"]
         if model["type"] != "BPE" or data.get("normalizer") != {"type": "Sequence", "normalizers": []}:
             raise ValueError("unsupported DeepSeek tokenizer model or normalizer")
