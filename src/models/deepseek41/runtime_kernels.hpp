@@ -14,6 +14,17 @@ cudaError_t scatter_expert_gpu(const float* input, const int* slots, float* part
                              int top_k, cudaStream_t stream);
 cudaError_t combine_experts_gpu(const float* parts, const int* ids, const float* shared, float* out,
                                int tokens, int top_k, cudaStream_t stream);
+cudaError_t combine_hc_post_bf16_gpu(const float* parts, const int* ids, const float* shared,
+                                     const float* post, const float* comb, float* h,
+                                     int tokens, int top_k, cudaStream_t stream);
+cudaError_t rope_pack_swa_gpu(const float* kv, uint8_t* swa_cache, int tokens, int slot_base, int64_t start,
+                              const Geometry& g, bool compressed, cudaStream_t stream);
+cudaError_t rope_pack_swa_devpos_gpu(const float* kv, uint8_t* swa_cache, int tokens, int slot_base,
+                                     const int64_t* dev_pos, int64_t pos_offset, const Geometry& g,
+                                     bool compressed, cudaStream_t stream);
+cudaError_t draft_swa_ring_update_copy_devpos_gpu(const float* seed_kv, uint8_t* saved_ring, uint8_t* dst_cache,
+                                                  int updates, const int64_t* dev_pos, const Geometry& g,
+                                                  cudaStream_t stream);
 cudaError_t combine_experts_bf16_gpu(const uint16_t* parts, const int* ids, const float* shared, float* out,
                                     int tokens, int top_k, bool round_bf16, cudaStream_t stream);
 cudaError_t dual_combine_hc_post_swap_bf16_gpu(
@@ -43,12 +54,26 @@ cudaError_t draft_greedy_gpu(const float* head,const float* bias,const int* ids,
                             const kernels::SamplerParams& sampling,int* status,cudaStream_t stream);
 // Fused Markov row + Q8_0/BF16 markov_w2 + greedy step (same results as the three kernels); counter starts at 0.
 constexpr int kDraftChainBlocks=4096;
+constexpr int kDraftSampleBlocks=512;
+struct DraftSampleOut {
+    int chain[8];
+    int status;
+    int counts[7];
+    int ids[7 * 64];
+    double probs[7 * 64];
+    float qprobs[7 * 64];
+};
 void draft_chain_lane_set_enabled(bool enabled);
 cudaError_t draft_chain_gpu(const void* w1,int w1_type,const void* w2,int w2_type,const float* head,const int* ids,
                            const int* input_inverse,const int* inverse,int vocab,const int* history,int history_size,
                            int step,int* chain,int* counts,const kernels::SamplerParams& sampling,int* status,
                            float* markov,float* bias,bool round,double* part_values,int* part_tokens,unsigned* counter,
                            cudaStream_t stream);
+cudaError_t draft_chain_sample_gpu(const void* w1,int w1_type,const void* w2,int w2_type,const float* head,const int* ids,
+                                   const int* input_inverse,const int* inverse,int vocab,const int* history,int history_size,
+                                   int64_t position,int step,DraftSampleOut* out,int* counts,const kernels::SamplerParams& sampling,
+                                   float* markov,float* bias,bool round,double* part_values,int* part_tokens,unsigned* counter,
+                                   cudaStream_t stream);
 void draft_chain_set_enabled(bool enabled);
 bool draft_chain_enabled();
 } // namespace strata::models::deepseek41

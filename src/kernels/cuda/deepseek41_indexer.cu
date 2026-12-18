@@ -135,6 +135,7 @@ __global__ void __launch_bounds__(1024) select_topk_kernel(const float* scores, 
     const int token = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const float* s = scores + int64_t(token) * rows;
     __shared__ unsigned hist[4][256];
+    __shared__ unsigned bin_c[256], bin_v[256];
     __shared__ unsigned wsum[8];
     __shared__ unsigned s_prefix, s_want;
     __shared__ int positions[K];
@@ -163,8 +164,8 @@ __global__ void __launch_bounds__(1024) select_topk_kernel(const float* scores, 
                     if (lane >= d) v += n;
                 }
                 if (lane == 31) wsum[warp] = v;
-                hist[1][tid] = c;
-                hist[2][tid] = v;
+                bin_c[tid] = c;
+                bin_v[tid] = v;
             }
             __syncthreads();
             if (tid < 8) {
@@ -179,8 +180,8 @@ __global__ void __launch_bounds__(1024) select_topk_kernel(const float* scores, 
             __syncthreads();
             if (tid < 256) {
                 const unsigned woff = warp ? wsum[warp - 1] : 0u;
-                const unsigned incl = woff + hist[2][tid];
-                const unsigned excl = incl - hist[1][tid];
+                const unsigned incl = woff + bin_v[tid];
+                const unsigned excl = incl - bin_c[tid];
                 if ((excl < want && incl >= want) || (tid == 255 && incl < want)) {
                     s_want = want - excl;
                     s_prefix = prefix | (unsigned(255 - tid) << shift);
@@ -221,13 +222,17 @@ __global__ void __launch_bounds__(1024) select_topk_kernel(const float* scores, 
             const unsigned k = radix_key(s[i]);
             take = k > prefix || (k == prefix && unsigned(rank++) < want);
         }
-        if (take) positions[atomicAdd(&count, 1)] = i;
+        if (take) {
+            const int idx = atomicAdd(&count, 1);
+            if (idx < K) positions[idx] = i;
+        }
     }
     __syncthreads();
     const int64_t visible = (start + token + 1) / ratio;
+    const int taken = min(count, K);
     if (tid < K) {
         int id = INT_MAX;
-        if (tid < count) {
+        if (tid < taken) {
             const int column = positions[tid];
             const int candidate = blocks ? blocks[int64_t(token) * 2048 + column / 8] * 8 + column % 8 : column;
             if (s[column] > -INFINITY && candidate >= 0 && candidate < key_rows && candidate < visible) id = candidate;

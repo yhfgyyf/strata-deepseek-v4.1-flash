@@ -900,7 +900,8 @@ __device__ __forceinline__ void kloop(float (&acc)[4][NTN][4], uint8_t* smem, co
 
 template <int T, bool GU, bool BF16_OUT = false>
 __global__ void __launch_bounds__(THR, 1)
-bf16_kernel(const FusedMoeBatch b, const Geom geo, const Tables tb, const __nv_bfloat16* __restrict__ act,
+bf16_kernel(const __grid_constant__ FusedMoeBatch b, const __grid_constant__ Geom geo, const __grid_constant__ Tables tb,
+            const __nv_bfloat16* __restrict__ act,
             const int32_t* __restrict__ src, const float* __restrict__ rw, const int32_t* __restrict__ dst,
             __nv_bfloat16* __restrict__ hout, float* __restrict__ parts) {
     constexpr int NFB = GU ? NFB_GU : NFB_D;

@@ -6,6 +6,9 @@
 #include <cuda_runtime.h>
 
 #include "strata/models/deepseek41/attention.hpp"
+#include "strata/models/deepseek41/ops.hpp"
+#include "../../models/deepseek41/runtime_kernels.hpp"
+#include "deepseek41_rotary_shared.cuh"
 #include <limits>
 
 namespace strata::models::deepseek41 {
@@ -199,6 +202,81 @@ cudaError_t fake_quant_index_gpu(float* keys,int rows,cudaStream_t stream) {
   if (!keys || rows < 1) return cudaErrorInvalidValue;
   if(rows>=4096)index_vectorized::quant_rows<true><<<(rows+7)/8,256,0,stream>>>(keys,nullptr,keys,rows);
   else pack_index_kernel<<<dim3(rows,4),32,0,stream>>>(keys,nullptr,keys);
+  return cudaGetLastError();
+}
+
+// Fused forward RoPE (heads=1, dim=512, last 64 dims) + BF16 round + FP8-E4M3/UE8M0 SWA packing.
+// Bit-exact with rope_round_shared_kernel + pack_swa_kernel on contiguous 528-byte SWA rows.
+template <bool RingMod128>
+__global__ void rope_pack_swa_kernel(const float* __restrict__ kv, uint8_t* __restrict__ cache,
+                                     int slot_base, int64_t start_host, const int64_t* __restrict__ dev_pos,
+                                     int64_t pos_offset,
+                                     STRATA_ROTARY_GRID_CONST RotaryFrequencies f) {
+  const int token = int(blockIdx.x);
+  const int group = int(blockIdx.y);
+  const int lane = int(threadIdx.x);
+  const int d = group * kSwaGroup + lane;
+  const int64_t start = dev_pos ? (*dev_pos + pos_offset) : start_host;
+  float x = kv[int64_t(token) * kDim + d];
+  if (group >= 14) {
+    const float peer = __shfl_xor_sync(0xffffffffu, x, 1);
+    const float a = (lane & 1) ? peer : x;
+    const float b = (lane & 1) ? x : peer;
+    const int pair = ((group - 14) * 32 + (lane & ~1)) >> 1;
+    const float angle = float(start + int64_t(token)) * f.value[pair];
+    float sn, cs;
+    sincosf(angle, &sn, &cs);
+    x = (lane & 1) ? (a * sn + b * cs) : (a * cs - b * sn);
+  }
+  x = __bfloat162float(__float2bfloat16_rn(x));
+  const float amax = warp_absmax(fabsf(x));
+  const float scale = ceil_pow2(fmaxf(amax, 1.0e-4f) / kFp8Max);
+  const float scaled = __fdiv_rn(x, scale);
+  const int64_t slot = RingMod128 ? ((start + int64_t(token)) & 127) : (int64_t(slot_base) + int64_t(token));
+  uint8_t* row = cache + slot * kSwaRowBytes;
+  row[d] = fp8_bits(fmaxf(-kFp8Max, fminf(kFp8Max, scaled)));
+  if (lane == 0) row[kDim + group] = (__float_as_uint(scale) >> 23) & 0xff;
+}
+
+__global__ void draft_swa_ring_copy_devpos_kernel(const uint8_t* __restrict__ saved_ring,
+                                                  uint8_t* __restrict__ dst_cache,
+                                                  const int64_t* __restrict__ dev_pos) {
+  const int r = int(blockIdx.x);
+  const int tid = int(threadIdx.x);
+  if (tid >= 33) return; // 33 * 16B = 528B exact
+  const int at = int((*dev_pos - 128) & 127);
+  const int src_row = (at + r) & 127;
+  const uint4* src4 = reinterpret_cast<const uint4*>(saved_ring + int64_t(src_row) * kSwaRowBytes);
+  uint4* dst4 = reinterpret_cast<uint4*>(dst_cache + int64_t(r) * kSwaRowBytes);
+  dst4[tid] = src4[tid];
+}
+
+cudaError_t rope_pack_swa_gpu(const float* kv, uint8_t* swa_cache, int tokens, int slot_base, int64_t start,
+                              const Geometry& g, bool compressed, cudaStream_t stream) {
+  if (!kv || !swa_cache || tokens < 1 || slot_base < 0 || start < 0 || g.rope_dim != 64) return cudaErrorInvalidValue;
+  const auto frequencies = rotary_frequencies(g, compressed);
+  rope_pack_swa_kernel<false><<<dim3(tokens, 16), 32, 0, stream>>>(kv, swa_cache, slot_base, start, nullptr, 0, frequencies);
+  return cudaGetLastError();
+}
+
+cudaError_t rope_pack_swa_devpos_gpu(const float* kv, uint8_t* swa_cache, int tokens, int slot_base,
+                                     const int64_t* dev_pos, int64_t pos_offset, const Geometry& g,
+                                     bool compressed, cudaStream_t stream) {
+  if (!kv || !swa_cache || !dev_pos || tokens < 1 || slot_base < 0 || g.rope_dim != 64) return cudaErrorInvalidValue;
+  const auto frequencies = rotary_frequencies(g, compressed);
+  rope_pack_swa_kernel<false><<<dim3(tokens, 16), 32, 0, stream>>>(kv, swa_cache, slot_base, 0, dev_pos, pos_offset, frequencies);
+  return cudaGetLastError();
+}
+
+cudaError_t draft_swa_ring_update_copy_devpos_gpu(const float* seed_kv, uint8_t* saved_ring, uint8_t* dst_cache,
+                                                  int updates, const int64_t* dev_pos, const Geometry& g,
+                                                  cudaStream_t stream) {
+  if (!seed_kv || !saved_ring || !dst_cache || !dev_pos || updates < 1 || g.rope_dim != 64) return cudaErrorInvalidValue;
+  const auto frequencies = rotary_frequencies(g, false);
+  rope_pack_swa_kernel<true><<<dim3(updates, 16), 32, 0, stream>>>(seed_kv, saved_ring, 0, 0, dev_pos, -int64_t(updates), frequencies);
+  const auto err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+  draft_swa_ring_copy_devpos_kernel<<<128, 64, 0, stream>>>(saved_ring, dst_cache, dev_pos);
   return cudaGetLastError();
 }
 } // namespace strata::models::deepseek41

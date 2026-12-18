@@ -129,6 +129,7 @@ struct Distribution {
     std::vector<float> proposal_probabilities;
 };
 Distribution distribution(const float* logits,int vocab,const kernels::SamplerParams& params,const std::vector<int>& history);
+Distribution distribution_from_topk(const int32_t* ids,const float* values,int count,const kernels::SamplerParams& params);
 void validate_sampling(const kernels::SamplerParams& params);
 float draw_uniform(uint64_t seed,uint64_t counter);
 int sample(const Distribution& probabilities,float uniform);

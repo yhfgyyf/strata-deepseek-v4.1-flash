@@ -67,6 +67,11 @@ struct StateCopyBatch {StateCopyJob jobs[96]{};int count=0,blocks=0;};
 cudaError_t state_copy_gpu(const StateCopyBatch& batch,cudaStream_t stream);
 // Lowest ID wins ties; -1 marks a nonfinite or empty row, checked when consumed.
 cudaError_t target_greedy_gpu(const float* logits,int* ids,int vocab,int tokens,cudaStream_t stream);
+// Exact Top-64 per row (descending by value, ascending by ID on ties); status bit 0 = nonfinite, bit 1 = empty (-inf).
+constexpr int kTargetTopK = 64;
+constexpr int kTargetTopKParts = 32;
+cudaError_t target_topk_gpu(const float* logits,float* part_vals,int* part_ids,int* part_bad,
+                            float* out_vals,int* out_ids,int* status,int vocab,int tokens,cudaStream_t stream);
 cudaError_t route_group_short_gpu(const int* ids,const float* weights,int* rows,int* slots,float* grouped,int tokens,cudaStream_t stream);
 // handoff holds tokens*6 IDs followed by the first invalid slot, or -1.
 cudaError_t route_handoff_short_gpu(const int* ids,const float* weights,int* rows,int* slots,float* grouped,int* handoff,int tokens,cudaStream_t stream);
@@ -104,6 +109,9 @@ void rope_shared_fused_set_enabled(bool enabled);
 cudaError_t rope_round_gpu(float* x, const uint16_t* in_bf, uint16_t* out_bf, int heads, int head_dim, int tokens, int64_t start,
                            const Geometry& g, bool compressed, bool inverse, cudaStream_t s, bool pre_round = false,
                            bool keep_float = true);
+cudaError_t rope_round_devpos_gpu(float* x, const uint16_t* in_bf, uint16_t* out_bf, int heads, int head_dim, int tokens,
+                                  const int64_t* dev_pos, int64_t pos_offset, const Geometry& g, bool compressed, bool inverse,
+                                  cudaStream_t s, bool pre_round = false, bool keep_float = true);
 bool rope_shared_fused_enabled_value();
 void rope_fused_set_enabled(bool enabled);
 bool rope_fused_enabled_value();
@@ -149,6 +157,8 @@ cudaError_t hc_post_bf16_gpu(const float* residual, const float* branch, const f
                         float* out, int hidden, int tokens, cudaStream_t stream);
 cudaError_t swiglu_bf16_gpu(const float* gate, const float* up, const float* routing_weights,
                        float* out, int width, int tokens, float limit, cudaStream_t stream);
+cudaError_t swiglu_bf16_round_inputs_gpu(const float* gate, const float* up, const float* routing_weights,
+                                         float* out, int width, int tokens, float limit, cudaStream_t stream);
 cudaError_t engram_gate_bf16_gpu(float* residual, const float* kv, const float* q_weight,
                            const float* k_weight, const uint8_t* image, int tokens, int hidden,
                            cudaStream_t stream);
@@ -160,8 +170,12 @@ cudaError_t hc_project_split_hbf16_gpu(const uint16_t* x_bf16, const float* fn, 
                                        float norm_eps, float hc_eps, int iterations, cudaStream_t stream);
 cudaError_t hc_pre_hbf16_gpu(const uint16_t* residual_bf16, const float* pre, float* out, int hidden, int tokens,
                              cudaStream_t stream);
+cudaError_t hc_pre_rms_hbf16_gpu(const uint16_t* residual_bf16, const float* pre, const float* weight, float* out,
+                                 uint16_t* out_bf16, int width, int tokens, float eps, cudaStream_t stream);
+cudaError_t q5k_bf16_mma_gpu(const void* weights, const float* x, float* out, int rows, int cols, int tokens,
+                             int64_t ldx, int64_t ldy, bool round_output, cudaStream_t stream);
 cudaError_t hc_post_hbf16_gpu(const uint16_t* residual_bf16, const float* branch, const float* post, const float* comb,
-                              uint16_t* out_bf16, int hidden, int tokens, cudaStream_t stream);
+                              uint16_t* out_bf16, int hidden, int tokens, cudaStream_t stream, bool round_branch = false);
 cudaError_t engram_gate_hbf16_gpu(uint16_t* residual_bf16, const float* kv, const float* q_weight,
                                   const float* k_weight, const uint8_t* image, int tokens, int hidden,
                                   cudaStream_t stream);

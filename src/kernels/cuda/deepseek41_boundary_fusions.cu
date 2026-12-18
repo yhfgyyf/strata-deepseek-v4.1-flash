@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cmath>
+#include <cstdlib>
 #include "strata/models/deepseek41/kernels.hpp"
 namespace strata::models::deepseek41 {
 namespace boundary_detail {
@@ -14,6 +15,15 @@ __device__ float sum_block(float v) {
     if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = v;
     __syncthreads();
     v = threadIdx.x < 8 ? sums[threadIdx.x] : 0;
+    if (threadIdx.x < 32) for (int delta = 16; delta; delta >>= 1) v += __shfl_down_sync(0xffffffff, v, delta);
+    return v;
+}
+__device__ float sum_block_32w(float v) {
+    __shared__ float sums[32];
+    for (int delta = 16; delta; delta >>= 1) v += __shfl_down_sync(0xffffffff, v, delta);
+    if ((threadIdx.x & 31) == 0) sums[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = threadIdx.x < 32 ? sums[threadIdx.x] : 0.f;
     if (threadIdx.x < 32) for (int delta = 16; delta; delta >>= 1) v += __shfl_down_sync(0xffffffff, v, delta);
     return v;
 }
@@ -52,9 +62,13 @@ __global__ void hc_post_fused_kernel(const float* x, const float* branch, const 
     }
 }
 
-__global__ void swiglu_fused_kernel(const float* gate, const float* up, const float* weights, float* out, int width, int64_t n, float limit) {
+__global__ void swiglu_fused_kernel(const float* gate, const float* up, const float* weights, float* out, int width, int64_t n, float limit, bool round_inputs) {
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x) {
         float g = gate[i], u = up[i];
+        if (round_inputs) {
+            g = __bfloat162float(__float2bfloat16_rn(g));
+            u = __bfloat162float(__float2bfloat16_rn(u));
+        }
         if (limit > 0) { g = fminf(g, limit); u = fminf(fmaxf(u, -limit), limit); }
         out[i] = __bfloat162float(__float2bfloat16_rn(g * sigmoid(g) * u * (weights ? weights[i / width] : 1.f)));
     }
@@ -255,6 +269,101 @@ __global__ void __launch_bounds__(256) hc_pre_rms_resident_q8_kernel(const float
         q8_block_store(xi, lane, row + (warp + 8 * i) * 36);
     }
 }
+// High-occupancy 1024-thread (32-warp) variant of hc_pre_rms_resident_q8 for Decode width=5120:
+// 5 elements/thread (4x higher MLP, ~28 regs vs 64), exact 32-element Q8_1 block per warp.
+template<int W>
+__global__ void __launch_bounds__(1024, 1) hc_pre_rms_resident_q8_1024_kernel(
+    const float* __restrict__ h, const float* __restrict__ pre, const float* __restrict__ weight,
+    float* __restrict__ out, uint8_t* __restrict__ q8, float eps) {
+    static_assert(W % 1024 == 0, "width must be multiple of 1024");
+    constexpr int P = W / 1024;
+    const int token = blockIdx.x;
+    const float4 pv = __ldg(reinterpret_cast<const float4*>(pre + token * 4));
+    const float* hb = h + int64_t(token) * 4 * W + threadIdx.x;
+    float v[P], wv[P];
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        const int col = i * 1024;
+        float sum = 0.f;
+        sum += pv.x * __ldg(hb + col);
+        sum += pv.y * __ldg(hb + W + col);
+        sum += pv.z * __ldg(hb + 2 * W + col);
+        sum += pv.w * __ldg(hb + 3 * W + col);
+        v[i] = __bfloat162float(__float2bfloat16_rn(sum));
+    }
+#pragma unroll
+    for (int i = 0; i < P; ++i) wv[i] = weight ? __ldg(weight + threadIdx.x + i * 1024) : 1.f;
+    float square = 0.f;
+#pragma unroll
+    for (int i = 0; i < P; ++i) square += v[i] * v[i];
+    square = sum_block_32w(square);
+    __shared__ float inverse;
+    if (threadIdx.x == 0) inverse = rsqrtf(square / W + eps);
+    __syncthreads();
+    const float inv = inverse;
+    float* o = out + int64_t(token) * W + threadIdx.x;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint8_t* row = q8 + int64_t(token) * (W / 32) * 36;
+#pragma unroll
+    for (int i = 0; i < P; ++i) {
+        const float xi = __bfloat162float(__float2bfloat16_rn(v[i] * inv * wv[i]));
+        o[i * 1024] = xi;
+        q8_block_store(xi, lane, row + (warp + 32 * i) * 36);
+    }
+}
+// Fused Prefill hc_pre_hbf16 + rms_resident (width=5120) with optional BF16 copy (eliminates intermediate work.x
+// DRAM write+read AND downstream bf_contig_vec4 conversion!). Uses 5x coalesced uint2 (4 BF16) reads & float4 stores.
+template<int W>
+__global__ void __launch_bounds__(256) hc_pre_rms_hbf16_kernel(
+    const uint16_t* __restrict__ x_bf, const float* __restrict__ pre, const float* __restrict__ weight,
+    float* __restrict__ out, uint16_t* __restrict__ out_bf, float eps) {
+    static_assert(W % 1024 == 0, "width must be multiple of 1024");
+    constexpr int P4 = W / 1024; // 5 float4s = 20 elements per thread
+    const int token = blockIdx.x;
+    const float4 pv = __ldg(reinterpret_cast<const float4*>(pre + int64_t(token) * 4));
+    const uint2* h0 = reinterpret_cast<const uint2*>(x_bf + int64_t(token) * 4 * W) + threadIdx.x;
+    constexpr int W4 = W >> 2;
+    float4 v[P4];
+    float square = 0.f;
+#pragma unroll
+    for (int i = 0; i < P4; ++i) {
+        const int off = i * 256;
+        const uint2 a0 = h0[off];
+        const uint2 a1 = h0[W4 + off];
+        const uint2 a2 = h0[2 * W4 + off];
+        const uint2 a3 = h0[3 * W4 + off];
+        float s0 = pv.x * __uint_as_float(a0.x << 16) + pv.y * __uint_as_float(a1.x << 16)
+                 + pv.z * __uint_as_float(a2.x << 16) + pv.w * __uint_as_float(a3.x << 16);
+        float s1 = pv.x * __uint_as_float(a0.x & 0xffff0000u) + pv.y * __uint_as_float(a1.x & 0xffff0000u)
+                 + pv.z * __uint_as_float(a2.x & 0xffff0000u) + pv.w * __uint_as_float(a3.x & 0xffff0000u);
+        float s2 = pv.x * __uint_as_float(a0.y << 16) + pv.y * __uint_as_float(a1.y << 16)
+                 + pv.z * __uint_as_float(a2.y << 16) + pv.w * __uint_as_float(a3.y << 16);
+        float s3 = pv.x * __uint_as_float(a0.y & 0xffff0000u) + pv.y * __uint_as_float(a1.y & 0xffff0000u)
+                 + pv.z * __uint_as_float(a2.y & 0xffff0000u) + pv.w * __uint_as_float(a3.y & 0xffff0000u);
+        const float2 r01 = __bfloat1622float2(__floats2bfloat162_rn(s0, s1));
+        const float2 r23 = __bfloat1622float2(__floats2bfloat162_rn(s2, s3));
+        v[i] = make_float4(r01.x, r01.y, r23.x, r23.y);
+        square += r01.x * r01.x + r01.y * r01.y + r23.x * r23.x + r23.y * r23.y;
+    }
+    square = sum_block(square);
+    __shared__ float inverse;
+    if (threadIdx.x == 0) inverse = rsqrtf(square / W + eps);
+    __syncthreads();
+    const float inv = inverse;
+    const float4* w4 = weight ? (reinterpret_cast<const float4*>(weight) + threadIdx.x) : nullptr;
+    float4* o4 = reinterpret_cast<float4*>(out + int64_t(token) * W) + threadIdx.x;
+    uint2* ob4 = out_bf ? (reinterpret_cast<uint2*>(out_bf + int64_t(token) * W) + threadIdx.x) : nullptr;
+#pragma unroll
+    for (int i = 0; i < P4; ++i) {
+        const int off = i * 256;
+        const float4 wv = w4 ? __ldg(w4 + off) : make_float4(1.f, 1.f, 1.f, 1.f);
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(v[i].x * inv * wv.x, v[i].y * inv * wv.y);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(v[i].z * inv * wv.z, v[i].w * inv * wv.w);
+        const float2 f01 = __bfloat1622float2(b01), f23 = __bfloat1622float2(b23);
+        o4[off] = make_float4(f01.x, f01.y, f23.x, f23.y);
+        if (ob4) ob4[off] = make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
+    }
+}
 __global__ void hc_pre_hbf16_vec4_kernel(const uint16_t* __restrict__ x_bf, const float* __restrict__ pre,
                                          float* __restrict__ out, int hidden, int64_t n4) {
     const int h4 = hidden >> 2;
@@ -279,13 +388,18 @@ __global__ void hc_pre_hbf16_vec4_kernel(const uint16_t* __restrict__ x_bf, cons
 }
 __global__ void hc_post_hbf16_vec4_kernel(const uint16_t* __restrict__ x_bf, const float* __restrict__ branch,
                                           const float* __restrict__ post, const float* __restrict__ comb,
-                                          uint16_t* __restrict__ out_bf, int hidden, int64_t n4) {
+                                          uint16_t* __restrict__ out_bf, int hidden, int64_t n4, bool round_branch) {
     const int h4 = hidden >> 2;
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += int64_t(gridDim.x) * blockDim.x) {
         const int token = int(i / h4), d = int(i - int64_t(token) * h4) * 4;
         const uint16_t* base_in = x_bf + int64_t(token) * 4 * hidden + d;
         uint16_t* base_out = out_bf + int64_t(token) * 4 * hidden + d;
-        const float4 br = *reinterpret_cast<const float4*>(branch + i * 4);
+        float4 br = *reinterpret_cast<const float4*>(branch + i * 4);
+        if (round_branch) {
+            const float2 r01 = __bfloat1622float2(__floats2bfloat162_rn(br.x, br.y));
+            const float2 r23 = __bfloat1622float2(__floats2bfloat162_rn(br.z, br.w));
+            br = make_float4(r01.x, r01.y, r23.x, r23.y);
+        }
         const float4 pv = __ldg(reinterpret_cast<const float4*>(post + int64_t(token) * 4));
         const float ps[4] = {pv.x, pv.y, pv.z, pv.w};
         const float* cm = comb + int64_t(token) * 16;
@@ -367,7 +481,11 @@ cudaError_t rms_bf16_q8_gpu(const float* x, const float* w, float* out, void* q8
 }
 cudaError_t hc_pre_rms_bf16_q8_gpu(const float* h, const float* pre, const float* w, float* out, void* q8, int width, int tokens, float eps, cudaStream_t s) {
     if (!h || !pre || !out || !q8 || width != 5120 || tokens < 1 || eps <= 0 || !rms_resident_enabled.load()) return cudaErrorNotSupported;
-    hc_pre_rms_resident_q8_kernel<5120><<<tokens, 256, 0, s>>>(h, pre, w, out, static_cast<uint8_t*>(q8), eps);
+    static const bool use1024 = [] { const char* v = std::getenv("STRATA_DS41_HC_PRE_RMS_1024"); return !v || v[0] != '0'; }();
+    if (use1024 && ((reinterpret_cast<uintptr_t>(pre) & 15) == 0))
+        hc_pre_rms_resident_q8_1024_kernel<5120><<<tokens, 1024, 0, s>>>(h, pre, w, out, static_cast<uint8_t*>(q8), eps);
+    else
+        hc_pre_rms_resident_q8_kernel<5120><<<tokens, 256, 0, s>>>(h, pre, w, out, static_cast<uint8_t*>(q8), eps);
     return cudaGetLastError();
 }
 cudaError_t hc_pre_bf16_gpu(const float* x, const float* pre, float* out, int hidden, int tokens, cudaStream_t s) {
@@ -381,7 +499,11 @@ cudaError_t hc_post_bf16_gpu(const float* x, const float* branch, const float* p
 }
 cudaError_t swiglu_bf16_gpu(const float* g, const float* u, const float* w, float* out, int width, int tokens, float limit, cudaStream_t s) {
     if (width < 1 || tokens < 1) return cudaErrorInvalidValue;
-    swiglu_fused_kernel<<<grid(int64_t(width)*tokens),256,0,s>>>(g,u,w,out,width,int64_t(width)*tokens,limit); return cudaGetLastError();
+    swiglu_fused_kernel<<<grid(int64_t(width)*tokens),256,0,s>>>(g,u,w,out,width,int64_t(width)*tokens,limit,false); return cudaGetLastError();
+}
+cudaError_t swiglu_bf16_round_inputs_gpu(const float* g, const float* u, const float* w, float* out, int width, int tokens, float limit, cudaStream_t s) {
+    if (width < 1 || tokens < 1) return cudaErrorInvalidValue;
+    swiglu_fused_kernel<<<grid(int64_t(width)*tokens),256,0,s>>>(g,u,w,out,width,int64_t(width)*tokens,limit,true); return cudaGetLastError();
 }
 cudaError_t engram_gate_bf16_gpu(float* h,const float* kv,const float* qw,const float* kw,const uint8_t* image,int n,int d,cudaStream_t stream){
  if(n<1||d<1)return cudaErrorInvalidValue;
@@ -397,11 +519,22 @@ cudaError_t hc_pre_hbf16_gpu(const uint16_t* x_bf, const float* pre, float* out,
     hc_pre_hbf16_vec4_kernel<<<grid(n4), 256, 0, s>>>(x_bf, pre, out, hidden, n4);
     return cudaGetLastError();
 }
+cudaError_t hc_pre_rms_hbf16_gpu(const uint16_t* x_bf, const float* pre, const float* w, float* out, uint16_t* out_bf,
+                                 int width, int tokens, float eps, cudaStream_t s) {
+    if (!x_bf || !pre || !out || width != 5120 || tokens < 1 || eps <= 0 ||
+        ((reinterpret_cast<uintptr_t>(x_bf) & 7) != 0) ||
+        ((reinterpret_cast<uintptr_t>(out) & 15) != 0) ||
+        (w && (reinterpret_cast<uintptr_t>(w) & 15) != 0) ||
+        (out_bf && (reinterpret_cast<uintptr_t>(out_bf) & 7) != 0))
+        return cudaErrorNotSupported;
+    hc_pre_rms_hbf16_kernel<5120><<<tokens, 256, 0, s>>>(x_bf, pre, w, out, out_bf, eps);
+    return cudaGetLastError();
+}
 cudaError_t hc_post_hbf16_gpu(const uint16_t* x_bf, const float* branch, const float* post, const float* comb,
-                              uint16_t* out_bf, int hidden, int tokens, cudaStream_t s) {
+                              uint16_t* out_bf, int hidden, int tokens, cudaStream_t s, bool round_branch) {
     if (!x_bf || !branch || !post || !comb || !out_bf || hidden < 4 || (hidden & 3) || tokens < 1) return cudaErrorInvalidValue;
     const int64_t n4 = int64_t(hidden >> 2) * tokens;
-    hc_post_hbf16_vec4_kernel<<<grid(n4), 256, 0, s>>>(x_bf, branch, post, comb, out_bf, hidden, n4);
+    hc_post_hbf16_vec4_kernel<<<grid(n4), 256, 0, s>>>(x_bf, branch, post, comb, out_bf, hidden, n4, round_branch);
     return cudaGetLastError();
 }
 cudaError_t engram_gate_hbf16_gpu(uint16_t* h_bf, const float* kv, const float* qw, const float* kw,

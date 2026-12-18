@@ -293,7 +293,7 @@ void Runtime::Impl::route(int layer,int tokens,Workspace& w,int phase) {
     if(side){gpu_check(cudaEventRecord(route_ready.value,copies));route_side_pending=true;}
     if(phase==2&&route_predict_on()){route_predict(0,layer+1,w.x,tokens,w);route_predict(1,layer+2,w.x,tokens,w);}
 }
-void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,int phase,std::vector<int>* deferred_routes,bool routes_ready) {
+void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,int phase,std::vector<int>* deferred_routes,bool routes_ready,bool fuse_hc_post) {
     prefill::LedgerScope moe_trace(options.trace,"ds41.moe");
     const bool prefill=phase!=2;
     const bool cpu_misses=options.decode_cpu_misses&&!prefill;
@@ -1041,14 +1041,24 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
         spec->pending.clear();
     }
     run_cpu_experts();
-    gpu_check(combine_experts_gpu(w.parts,w.route_ids,w.shared_out,w.branch,tokens,6,stream.value));round(w.branch,int64_t(tokens)*5120);
+    if(fuse_hc_post){
+        gpu_check(combine_hc_post_bf16_gpu(w.parts,w.route_ids,w.shared_out,w.post,w.comb,w.h,tokens,6,stream.value));
+    }else{
+        gpu_check(combine_experts_gpu(w.parts,w.route_ids,w.shared_out,w.branch,tokens,6,stream.value));round(w.branch,int64_t(tokens)*5120);
+    }
 }
 
-void Runtime::Impl::shared_moe_prefill(int layer,int tokens,Workspace& w,float* out) {
+void Runtime::Impl::shared_moe_prefill(int layer,int tokens,Workspace& w,float* out,bool prepared_bf_x) {
     prefill::LedgerScope trace(options.trace,"ds41.moe.shared.submit");
-    matmul(tensor(layer,"ffn_gate_shexp"),w.x,w.shared_gate,tokens,w);
-    matmul(tensor(layer,"ffn_up_shexp"),w.x,w.shared_up,tokens,w);
-    gpu_check(swiglu_bf16_gpu(w.shared_gate,w.shared_up,nullptr,w.shared_act,2304,tokens,10.f,stream.value));
+    const auto& gate=tensor(layer,"ffn_gate_shexp");
+    const auto& up=tensor(layer,"ffn_up_shexp");
+    const bool bf_pair=tokens>8&&options.arithmetic==Arithmetic::production&&
+        (gate.type==30||gate.packed_bf16)&&(up.type==30||up.packed_bf16)&&
+        gate.cols==5120&&up.cols==5120&&w.max_bf_input_cols>=5120;
+    const bool defer_swiglu_round=options.arithmetic==Arithmetic::production;
+    matmul(gate,w.x,w.shared_gate,tokens,w,0,0,0,0,!defer_swiglu_round,false,0,bf_pair&&prepared_bf_x);
+    matmul(up,w.x,w.shared_up,tokens,w,0,0,0,0,!defer_swiglu_round,false,0,bf_pair);
+    gpu_check((defer_swiglu_round?swiglu_bf16_round_inputs_gpu:swiglu_bf16_gpu)(w.shared_gate,w.shared_up,nullptr,w.shared_act,2304,tokens,10.f,stream.value));
     matmul(tensor(layer,"ffn_down_shexp"),w.shared_act,out,tokens,w);
 }
 

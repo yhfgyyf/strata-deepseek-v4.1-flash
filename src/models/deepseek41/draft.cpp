@@ -26,6 +26,27 @@ bool draft_dp4a_enabled() {
     }();
     return on;
 }
+bool stochastic_gpu_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS41_STOCHASTIC_GPU");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+bool stochastic_adaptive_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS41_STOCHASTIC_ADAPTIVE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+bool draft_graph_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DS41_DRAFT_GRAPH");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
 }
 void DraftWork::init(WorkspaceLayout& layout,int vocab) {
     if(vocab<1||vocab>129280)throw std::invalid_argument("draft workspace vocabulary");
@@ -36,9 +57,12 @@ void DraftWork::init(WorkspaceLayout& layout,int vocab) {
     mean=f(7*5120);markov=f(7*256);bias=f(vocab);confidence_input=f(5376);confidence=f(7);head=f(7*vocab);
     cache=layout.alloc<uint8_t>(160*528);q_bf=layout.alloc<uint16_t>(7*32768);kv_bf=layout.alloc<uint16_t>(128*512);
     out_bf=layout.alloc<uint16_t>(7*32768);partial=layout.alloc<uint16_t>(8*32768);lse=f(8*64);
-    ids=layout.alloc<int>(7);routes=layout.alloc<int>(7*3);slots=layout.alloc<int64_t>(7*135);writes=layout.alloc<int64_t>(135);
+    ids=layout.alloc<int>(7);routes=layout.alloc<int>(7*3);slots=layout.alloc<int64_t>(7*135);writes=layout.alloc<int64_t>(135);dev_pos=layout.alloc<int64_t>(1);
     greedy_ids=layout.alloc<int>(9);penalty_counts=layout.alloc<int>(vocab);
     chain_values=layout.alloc<double>(kDraftChainBlocks);chain_tokens=layout.alloc<int>(kDraftChainBlocks);chain_counter=layout.alloc<unsigned>(1);
+    sample_part_values=layout.alloc<double>(uint64_t(kDraftSampleBlocks)*64);
+    sample_part_tokens=layout.alloc<int>(uint64_t(kDraftSampleBlocks)*64);
+    sample_out=layout.alloc<DraftSampleOut>(1);
     inject_hidden=f(128*15360);
 }
 DraftKvCache::DraftKvCache(core::DeviceArena& arena,bool floating) {
@@ -230,6 +254,157 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
     if(context_cache){context_cache->position=-1;context_cache->weights=&weights;}
     if(hidden!=d.main_hidden)gpu_check(cudaMemcpyAsync(d.main_hidden,hidden,int64_t(window)*15360*4,cudaMemcpyDeviceToDevice,stream));
     dump("draft.main_hidden",d.main_hidden,{window,15360});
+    if(d.writes_window!=window||d.writes_draft!=draft_tokens){
+        std::vector<int64_t> writes(window+draft_tokens);std::iota(writes.begin(),writes.end(),0);
+        std::vector<int64_t> slots(draft_tokens*(window+draft_tokens));for(int t=0;t<draft_tokens;++t)std::iota(slots.begin()+t*(window+draft_tokens),slots.begin()+(t+1)*(window+draft_tokens),0);
+        gpu_check(cudaMemcpyAsync(d.writes,writes.data(),writes.size()*8,cudaMemcpyHostToDevice,stream));
+        gpu_check(cudaMemcpyAsync(d.slots,slots.data(),slots.size()*8,cudaMemcpyHostToDevice,stream));
+        d.writes_window=window;d.writes_draft=draft_tokens;
+    }
+    const bool use_draft_graph = draft_graph_enabled() && !floating && !(c.capture && c.capture->enabled()) &&
+        context_cache && reuse && window == 128 && updates >= 1 && updates <= 7 &&
+        no_pad_small && draft_no_pad_mode() == 1 && draft_dp4a_enabled() && c.fused_moe &&
+        [&]{
+            for (int l = 0; l < 3; ++l) {
+                const auto& wo = weights.tensor(l, "attn_output_a");
+                const auto& wb = weights.tensor(l, "attn_output_b");
+                const auto& sg = weights.tensor(l, "ffn_gate_shexp");
+                const auto& su = weights.tensor(l, "ffn_up_shexp");
+                const auto& sd = weights.tensor(l, "ffn_down_shexp");
+                if (wo.type != 8 || !wo.packed_bf16 || wo.cols != 4096 || wo.rows != 8192) return false;
+                if (wb.type != 8 || !wb.packed_bf16) return false;
+                if ((weights.expert_type(l) != 10 && weights.expert_type(l) != 39) ||
+                    (sg.type != 2 && sg.type != 8 && sg.type != 30) ||
+                    su.type != sg.type || sd.type != sg.type) return false;
+            }
+            return true;
+        }();
+    if(use_draft_graph){
+        // Reset cached graphs if any static workspace/weight pointer or draft_tokens changed.
+        if(context_cache->forward_graph_draft_tokens!=draft_tokens || context_cache->forward_graph_work!=&d ||
+           context_cache->forward_graph_main_work!=&w){
+            for(auto& gr:context_cache->forward_graphs)gr=core::CapturedGraph{};
+            context_cache->forward_graph_disabled.fill(false);
+            context_cache->forward_graph_draft_tokens=draft_tokens;
+            context_cache->forward_graph_work=&d;
+            context_cache->forward_graph_main_work=&w;
+        }
+        gpu_check(cudaMemcpyAsync(d.dev_pos,&position,sizeof(int64_t),cudaMemcpyHostToDevice,stream));
+        if(c.stats){c.stats->draft_context_rows+=updates;c.stats->draft_context_projection_rows+=updates;}
+        const int mask=weights.input_vocab.inverse[128799];
+        std::array<int,7> input{};for(int i=0;i<draft_tokens;++i)input[i]=mask;
+        input[0]=weights.input_vocab.inverse[first];
+        gpu_check(cudaMemcpyAsync(d.ids,input.data(),draft_tokens*4,cudaMemcpyHostToDevice,stream));
+        const auto& embedding=weights.dense.at("token_embd.weight");
+        auto run_body=[&]{
+            const float* input_hidden=d.main_hidden+int64_t(128-updates)*15360;
+            draft_matrix_product(fc_weight,input_hidden,d.main_x,updates,c.blas,stream,w,c.arithmetic);
+            gpu_check(rms_bf16_gpu(d.main_x,static_cast<const float*>(weights.dense.at("enc.output_norm.weight").data),d.main_x,5120,updates,g.norm_eps,stream));
+            gpu_check(init_residual_gpu(embedding.data,embedding.type,d.ids,nullptr,nullptr,d.h,d.pre,draft_tokens,stream));
+            round(d.h,draft_tokens*20480);
+            CacheLayout cache{d.cache,160*528,32*528,528,32};
+            for(int layer=0;layer<3;++layer){
+                auto hc=[&](const char* stage,float* pre){
+                    const std::string p=std::string("hc_")+stage;
+                    gpu_check(hc_project_split_gpu(d.h,static_cast<const float*>(weights.tensor(layer,p+"_fn").data),d.mixes,
+                        static_cast<const float*>(weights.tensor(layer,p+"_scale").data),static_cast<const float*>(weights.tensor(layer,p+"_base").data),
+                        pre,d.post,d.comb,5120,draft_tokens,g.norm_eps,g.hc_eps,20,0,stream));
+                };
+                // 1) Update incremental SWA ring for `updates` new context rows first (uses w.expert_gate scratch),
+                //    then copy rotated 128-row ring into d.cache[0..127] using device-side *d.dev_pos.
+                const auto& w_kv=weights.tensor(layer,"attn_kv");
+                draft_matrix_product(w_kv,d.main_x,d.seed_kv,updates,c.blas,stream,w,c.arithmetic);
+                gpu_check(rms_bf16_gpu(d.seed_kv,static_cast<const float*>(weights.tensor(layer,"attn_kv_a_norm").data),d.seed_kv,512,updates,g.norm_eps,stream));
+                gpu_check(draft_swa_ring_update_copy_devpos_gpu(d.seed_kv,context_cache->packed[layer],d.cache,updates,d.dev_pos,g,stream));
+                // 2) Attention input: fuse hc_pre + rms + Q8_1 quantize once and share across attn_q_a and attn_kv!
+                hc("attn",d.attn_pre);
+                const auto& w_qa=weights.tensor(layer,"attn_q_a");
+                const bool q8_qa_kv=(w_qa.type==8&&w_qa.packed_bf16&&w_kv.type==8&&w_kv.packed_bf16);
+                bool fused_x=false;
+                if(q8_qa_kv)
+                    fused_x=hc_pre_rms_bf16_q8_gpu(d.h,d.pre,static_cast<const float*>(weights.tensor(layer,"attn_norm").data),
+                        d.x,w.expert_gate,5120,draft_tokens,g.norm_eps,stream)==cudaSuccess;
+                if(!fused_x){
+                    gpu_check(hc_pre_bf16_gpu(d.h,d.pre,d.x,5120,draft_tokens,stream));
+                    gpu_check(rms_bf16_gpu(d.x,static_cast<const float*>(weights.tensor(layer,"attn_norm").data),d.x,5120,draft_tokens,g.norm_eps,stream));
+                }
+                matmul(w_qa,d.x,d.qr,draft_tokens,w,0,0,0,0,true,fused_x);
+                matmul(w_kv,d.x,d.kv,draft_tokens,w,0,0,0,0,true,fused_x);
+                gpu_check(rms_bf16_gpu(d.kv,static_cast<const float*>(weights.tensor(layer,"attn_kv_a_norm").data),d.kv,512,draft_tokens,g.norm_eps,stream));
+                gpu_check(rope_pack_swa_devpos_gpu(d.kv,d.cache,draft_tokens,128,d.dev_pos,0,g,false,stream));
+                // 3) Q projection: fuse attn_q_a_norm + Q8_1 quantize for attn_q_b, then fused devpos RoPE -> d.q_bf.
+                const auto& w_qb=weights.tensor(layer,"attn_q_b");
+                const bool fused_r=(w_qb.type==8&&w_qb.packed_bf16)&&
+                    rms_bf16_q8_gpu(d.qr,static_cast<const float*>(weights.tensor(layer,"attn_q_a_norm").data),
+                        d.qr,w.expert_gate,1280,draft_tokens,g.norm_eps,stream)==cudaSuccess;
+                if(!fused_r)
+                    gpu_check(rms_bf16_gpu(d.qr,static_cast<const float*>(weights.tensor(layer,"attn_q_a_norm").data),d.qr,1280,draft_tokens,g.norm_eps,stream));
+                matmul(w_qb,d.qr,d.q,draft_tokens,w,0,0,0,0,true,fused_r);
+                gpu_check(rope_round_devpos_gpu(d.q,nullptr,d.q_bf,64,512,draft_tokens,d.dev_pos,0,g,false,false,stream,false,false));
+                // 4) CAKE draft attention + fused BF16->FP32 inverse devpos RoPE -> d.q.
+                PackedAttention a;a.q=d.q_bf;a.output=d.out_bf;a.tokens=draft_tokens;a.swa=cache;
+                a.swa_slots=d.slots;a.swa_topk=128+draft_tokens;a.splits=1;a.partial=d.partial;a.lse=d.lse;
+                a.sinks=static_cast<const float*>(weights.tensor(layer,"attn_sinks").data);
+                gpu_check(packed_attention_cake_draft_gpu(a,reinterpret_cast<int32_t*>(d.qr),size_t(draft_tokens)*1280*4,stream));
+                gpu_check(rope_round_devpos_gpu(d.q,d.out_bf,nullptr,64,512,draft_tokens,d.dev_pos,0,g,false,true,stream,false,true));
+                // 5) Attention output A/B + hc_post.
+                const auto& wo=weights.tensor(layer,"attn_output_a");
+                const auto& wb=weights.tensor(layer,"attn_output_b");
+                if(!kernels::native_deepseek_output_a_batch(8,wo.data,d.q,w.expert_gate,d.o_low,draft_tokens,stream))
+                    throw std::runtime_error("DSpark graph output_a_batch failed");
+                kernels::native_round_quantize_q8_1(d.o_low,w.expert_gate,8192,draft_tokens,stream);
+                matmul(wb,d.o_low,d.branch,draft_tokens,w,0,0,0,0,true,true);
+                gpu_check(hc_post_bf16_gpu(d.h,d.branch,d.post,d.comb,d.h,5120,draft_tokens,stream));
+                // 6) FFN input + router + fused MoE + hc_post.
+                hc("ffn",d.pre);
+                const auto& w_gate_inp=weights.tensor(layer,"ffn_gate_inp");
+                const bool fused_ffn=(w_gate_inp.type==8&&w_gate_inp.packed_bf16)&&
+                    hc_pre_rms_bf16_q8_gpu(d.h,d.attn_pre,static_cast<const float*>(weights.tensor(layer,"ffn_norm").data),
+                        d.x,w.expert_gate,5120,draft_tokens,g.norm_eps,stream)==cudaSuccess;
+                if(!fused_ffn){
+                    gpu_check(hc_pre_bf16_gpu(d.h,d.attn_pre,d.x,5120,draft_tokens,stream));
+                    gpu_check(rms_bf16_gpu(d.x,static_cast<const float*>(weights.tensor(layer,"ffn_norm").data),d.x,5120,draft_tokens,g.norm_eps,stream));
+                }
+                matmul(w_gate_inp,d.x,d.route_logits,draft_tokens,w,0,0,0,0,false,fused_ffn);
+                const auto& shared_gate=weights.tensor(layer,"ffn_gate_shexp");
+                const auto& shared_up=weights.tensor(layer,"ffn_up_shexp");
+                const auto& shared_down=weights.tensor(layer,"ffn_down_shexp");
+                const auto* route_bias=static_cast<const float*>(weights.dense.at("blk."+std::to_string(layer)+".exp_probs_b.bias").data);
+                gpu_check(route_parallel_gpu(d.route_logits,route_bias,nullptr,nullptr,d.routes,d.route_weights,128,3,draft_tokens,1.5f,stream));
+                gpu_check(draft_fused_moe_gpu(weights.expert(layer,0),weights.expert_type(layer),weights.projection_bytes(layer),shared_gate.data,
+                    shared_up.data,shared_down.data,shared_gate.type,d.x,d.routes,d.route_weights,w.group_act,d.branch,draft_tokens,stream,d.parts));
+                gpu_check(hc_post_bf16_gpu(d.h,d.branch,d.post,d.comb,d.h,5120,draft_tokens,stream));
+            }
+            // 7) Output head.
+            gpu_check(hc_pre_bf16_gpu(d.h,d.pre,d.mean,5120,draft_tokens,stream));
+            const auto& out_w=weights.dense.at("output.weight");
+            const bool fused_out=(out_w.type==8&&out_w.packed_bf16)&&
+                rms_bf16_q8_gpu(d.mean,static_cast<const float*>(weights.dense.at("output_norm.weight").data),
+                    d.x,w.expert_gate,5120,draft_tokens,g.norm_eps,stream)==cudaSuccess;
+            if(!fused_out)
+                gpu_check(rms_bf16_gpu(d.mean,static_cast<const float*>(weights.dense.at("output_norm.weight").data),d.x,5120,draft_tokens,g.norm_eps,stream));
+            matmul(out_w,d.x,d.head,draft_tokens,w,0,0,0,0,false,fused_out);
+        };
+        auto& graph=context_cache->forward_graphs[updates-1];
+        auto& disabled=context_cache->forward_graph_disabled[updates-1];
+        if(!disabled&&!graph.valid()){
+            std::string error;
+            if(graph.begin(stream,error)){
+                try{run_body();}
+                catch(...){cudaGraph_t abandoned=nullptr;cudaStreamEndCapture(stream,&abandoned);if(abandoned)cudaGraphDestroy(abandoned);throw;}
+                if(!graph.end(stream,error)){graph=core::CapturedGraph{};disabled=true;}
+            }else disabled=true;
+        }
+        if(!disabled&&graph.valid()){
+            std::string error;
+            if(!graph.launch(stream,error))throw std::runtime_error("DSpark forward graph "+error);
+            if(c.stats){c.stats->draft_batch_projection_calls+=3*13+1;c.stats->draft_fused_moe_calls+=3;}
+        }else{
+            run_body();
+            if(c.stats){c.stats->draft_batch_projection_calls+=3*8;c.stats->draft_fused_moe_calls+=3;}
+        }
+        context_cache->position=position;
+    }else{
     if(updates){
         const float* input_hidden=d.main_hidden+int64_t(window-updates)*15360;
         if(projected!=updates){
@@ -255,10 +430,6 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
     auto norm=[&](const float* x,const std::string& name,float* out,int width,int count,int layer){
         gpu_check((c.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(x,static_cast<const float*>(weights.tensor(layer,name).data),out,width,count,g.norm_eps,stream));
     };
-    std::vector<int64_t> writes(window+draft_tokens);std::iota(writes.begin(),writes.end(),0);
-    std::vector<int64_t> slots(draft_tokens*(window+draft_tokens));for(int t=0;t<draft_tokens;++t)std::iota(slots.begin()+t*(window+draft_tokens),slots.begin()+(t+1)*(window+draft_tokens),0);
-    gpu_check(cudaMemcpyAsync(d.writes,writes.data(),writes.size()*8,cudaMemcpyHostToDevice,stream));
-    gpu_check(cudaMemcpyAsync(d.slots,slots.data(),slots.size()*8,cudaMemcpyHostToDevice,stream));
     std::vector<int64_t> context_writes(updates);
     if(context_cache&&updates){
         for(int t=0;t<updates;++t)context_writes[t]=(update_begin+t)%128;
@@ -413,6 +584,7 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
     gpu_check((c.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(d.mean,static_cast<const float*>(weights.dense.at("output_norm.weight").data),d.x,5120,draft_tokens,g.norm_eps,stream));
     matmul(weights.dense.at("output.weight"),d.x,d.head,draft_tokens,w,0,0,0,0,false);
     dump("draft.head",d.head,{draft_tokens,vocab});
+    } // end if(use_draft_graph) else
     validate_sampling(sampling);
     const bool diagnostic=c.capture&&c.capture->enabled();
     const bool penalties=sampling.penalty_last_n>0&&(sampling.penalty_repeat!=1||sampling.penalty_freq!=0||sampling.penalty_present!=0);
@@ -464,6 +636,60 @@ DraftProposal draft_forward(DraftContext& c,const float* hidden,int window,int64
         for(int i=1;i<=draft_tokens;++i){proposal.tokens.push_back(chain[i]);proposal.distributions.push_back({{chain[i]},{1.0},{1.0f}});}
         if(c.stats)++c.stats->draft_gpu_rounds;
         return proposal;
+    }
+    {
+        const auto& markov_w1=weights.dense.at("markov_w1.weight");const auto& markov_w2=weights.dense.at("markov_w2.weight");
+        const bool sample_fused=stochastic_gpu_enabled()&&c.gpu_greedy&&!diagnostic&&
+            !sampling.greedy&&sampling.temperature>0.0f&&history_size<=w.max_tokens&&
+            draft_chain_enabled()&&(markov_w2.type==8||markov_w2.type==30)&&!markov_w2.packed_bf16&&
+            markov_w2.cols==256&&markov_w2.rows==vocab&&!(reinterpret_cast<uintptr_t>(markov_w2.data)&15)&&
+            (vocab+255)/256<=kDraftSampleBlocks;
+        if(sample_fused){
+            static_assert(offsetof(DraftSampleOut,status)==sizeof(DraftSampleOut::chain),"DraftSampleOut header layout");
+            DraftSampleOut host_out{};
+            host_out.chain[0]=first;host_out.status=0;
+            gpu_check(cudaMemcpyAsync(d.sample_out,&host_out,sizeof(host_out.chain)+sizeof(host_out.status),cudaMemcpyHostToDevice,stream));
+            std::vector<int> history;
+            if(penalties){
+                if(history_size>1)history.assign(token_history.end()-(history_size-1),token_history.end());
+                history.push_back(first);
+                gpu_check(cudaMemcpyAsync(w.ids,history.data(),history.size()*4,cudaMemcpyHostToDevice,stream));
+                gpu_check(cudaMemsetAsync(d.penalty_counts,0,vocab*4,stream));
+                gpu_check(draft_penalty_counts_gpu(w.ids,history_size,weights.gpu_vocab_inverse,d.penalty_counts,stream));
+            }
+            gpu_check(cudaMemsetAsync(d.chain_counter,0,sizeof(unsigned),stream));
+            for(int i=0;i<draft_tokens;++i){
+                check_cancel();
+                gpu_check(draft_chain_sample_gpu(markov_w1.data,markov_w1.type,markov_w2.data,markov_w2.type,
+                    d.head+int64_t(i)*vocab,weights.gpu_vocab_ids,weights.gpu_input_inverse,weights.gpu_vocab_inverse,vocab,
+                    penalties?w.ids:nullptr,history_size,position,i,d.sample_out,penalties?d.penalty_counts:nullptr,sampling,
+                    d.markov+i*256,d.bias,c.arithmetic==Arithmetic::production,d.sample_part_values,d.sample_part_tokens,d.chain_counter,stream));
+            }
+            DraftProposal proposal;
+            if(c.adaptive_confidence){
+                proposal.confidence.resize(draft_tokens);
+                gpu_check(draft_confidence_gpu(d.mean,d.markov,static_cast<const float*>(weights.dense.at("conf_proj.weight").data),
+                    d.confidence,nullptr,draft_tokens,stream));
+                gpu_check(cudaMemcpyAsync(proposal.confidence.data(),d.confidence,draft_tokens*4,cudaMemcpyDeviceToHost,stream));
+                if(c.stats)++c.stats->confidence_rounds;
+            }
+            gpu_check(cudaMemcpyAsync(&host_out,d.sample_out,sizeof(DraftSampleOut),cudaMemcpyDeviceToHost,stream));
+            gpu_check(cudaStreamSynchronize(stream));
+            if(host_out.status)throw std::runtime_error("DeepSeek GPU draft sampling support/nonfinite logit");
+            proposal.tokens.reserve(draft_tokens);proposal.distributions.reserve(draft_tokens);
+            for(int i=0;i<draft_tokens;++i){
+                const int keep=host_out.counts[i];
+                if(keep<1||keep>64)throw std::runtime_error("DeepSeek GPU draft sampling distribution size");
+                proposal.tokens.push_back(host_out.chain[i+1]);
+                Distribution dist;
+                dist.ids.assign(host_out.ids+i*64,host_out.ids+i*64+keep);
+                dist.probabilities.assign(host_out.probs+i*64,host_out.probs+i*64+keep);
+                dist.proposal_probabilities.assign(host_out.qprobs+i*64,host_out.qprobs+i*64+keep);
+                proposal.distributions.push_back(std::move(dist));
+            }
+            if(c.stats)++c.stats->draft_gpu_rounds;
+            return proposal;
+        }
     }
     std::vector<float> logits(draft_tokens*vocab);gpu_check(cudaMemcpyAsync(logits.data(),d.head,logits.size()*4,cudaMemcpyDeviceToHost,stream));gpu_check(cudaStreamSynchronize(stream));
     DraftProposal proposal;std::vector<int> history=token_history;history.push_back(first);int previous=first;
@@ -524,7 +750,7 @@ DraftProposal Session::propose(int first,const kernels::SamplerParams& sampling)
     DraftContext context{r.model,r.options.arithmetic,*r.draft_weights,d,s.work,r.blas,r.stream.value,
                          &s.capture,[&]{s.check_cancel();}};
     context.gpu_greedy=r.options.dspark_gpu_greedy;context.stats=&owner.counters;
-    context.adaptive_confidence=r.options.dspark_adaptive_verification;context.draft_tokens=r.options.dspark_draft_tokens;
+    context.adaptive_confidence=r.options.dspark_adaptive_verification&&((sampling.greedy||sampling.temperature==0)||stochastic_adaptive_enabled());context.draft_tokens=r.options.dspark_draft_tokens;
     context.kv_cache=r.options.dspark_incremental_kv?s.draft_kv.get():nullptr;
     context.fused_moe=r.options.dspark_fused_moe;context.batch_projection=r.options.dspark_batch_projection;
     auto proposal=draft_forward(context,d.main_hidden,window,s.position,first,s.tokens,sampling);

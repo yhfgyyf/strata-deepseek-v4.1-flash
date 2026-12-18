@@ -374,13 +374,16 @@ __device__ __forceinline__ uint32_t lds32u_g(const uint8_t* p) {
 // q in [-4, +3] is exact in BF16; each 16-element Q3_K scale group matches m16n8k16 K=16,
 // keeping the full FP32 scale d*(s-32) outside MMA (rel_L2 ~2.6e-5 vs exact FP32 Q3_K).
 __device__ __forceinline__ void q3k_decode4_q_bf16(uint32_t u4, uint32_t& p01, uint32_t& p23) {
-    const float f0 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7540u)) - 8388612.0f;
-    const float f1 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7541u)) - 8388612.0f;
-    const float f2 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7542u)) - 8388612.0f;
-    const float f3 = __uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7543u)) - 8388612.0f;
-    const __nv_bfloat162 h0 = __floats2bfloat162_rn(f0, f1), h1 = __floats2bfloat162_rn(f2, f3);
-    p01 = *reinterpret_cast<const uint32_t*>(&h0);
-    p23 = *reinterpret_cast<const uint32_t*>(&h1);
+    // Each byte of u4 is in 0..7; 0x4300 | u == bf16(128.0 + u) exact, so (128+u) - 132 == bf16(u - 4) bit-exact!
+    constexpr uint32_t kExp128 = 0x43434343u;
+    constexpr uint32_t kBias132 = 0x43044304u; // bf162(132.0f, 132.0f)
+    const uint32_t h0_u = __byte_perm(u4, kExp128, 0x4140u);
+    const uint32_t h1_u = __byte_perm(u4, kExp128, 0x4342u);
+    const __nv_bfloat162 b132 = *reinterpret_cast<const __nv_bfloat162*>(&kBias132);
+    const __nv_bfloat162 r0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&h0_u), b132);
+    const __nv_bfloat162 r1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&h1_u), b132);
+    p01 = *reinterpret_cast<const uint32_t*>(&r0);
+    p23 = *reinterpret_cast<const uint32_t*>(&r1);
 }
 template<int Blocks, bool CG = false>
 __device__ __forceinline__ void q3k_mma_rows(const uint8_t* ra, const uint8_t* rb, const uint16_t* xr, bool valid, int c,
@@ -735,27 +738,23 @@ __device__ __forceinline__ void ws_rows(const uint8_t* ra, const uint8_t* rb, co
     }
     }
 }
-__device__ __forceinline__ void ws_reduce(float (&acc)[4], float* part, int wg, int bar) {
-    const int lane = threadIdx.x & 31;
-    if (wg) {
-#pragma unroll
-        for (int e = 0; e < 4; ++e) part[((wg - 1) * 4 + e) * 32 + lane] = acc[e];
-    }
-    asm volatile("bar.sync %0, 128;" ::"r"(bar) : "memory");
-    if (!wg) {
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-            acc[e] = ((acc[e] + part[(0 * 4 + e) * 32 + lane]) + part[(1 * 4 + e) * 32 + lane]) + part[(2 * 4 + e) * 32 + lane];
-    }
-    asm volatile("bar.sync %0, 128;" ::"r"(bar) : "memory");
-}
 struct WsWork { Desc g[kMaxGroups]; int count; };
 template<int Type, bool GU, int T = 1> __host__ __device__ constexpr int ws_slot() { return 16 * T * (GU ? 20 : 9) * Fmt<Type>::bytes; }
 template<int Type> __host__ __device__ constexpr int ws_selectors() { return Type == 16 ? 256 : Type == 17 ? 512 : Type == 22 ? 1024 : 0; }
 template<int Type> __host__ __device__ constexpr int ws_lut() { return Type == 11 ? 0 : 384; }
+template<int Type, bool GU, int NS, int G, int T = 1, int DB = 1>
+__host__ __device__ constexpr size_t ws_smem_db() {
+    return size_t(NS) * ws_slot<Type, GU, T>() + size_t(ws_selectors<Type>()) * 8 + size_t(DB) * size_t(G) * T * 3 * 4 * 32 * 4 + 2 * NS * 8 + NS * 4;
+}
+template<int Type, bool GU, int NS, int G, int T = 1>
+__host__ __device__ constexpr int ws_part_db() {
+    return ws_smem_db<Type, GU, NS, G, T, 2>() <= 101376 ? 2 : 1;
+}
 template<int Type, bool GU, int NS, int G, int T = 1>
 __host__ __device__ constexpr size_t ws_smem() {
-    return size_t(NS) * ws_slot<Type, GU, T>() + ws_selectors<Type>() * 8 + size_t(NS) * T * 4 * 4 * 32 * 4 + 2 * NS * 8 + NS * 8;
+    // SMEM uint64_t sel keeps Reg<=96; per-group 3-role bar.sync reduction (1536 B/group) shrinks part
+    // and eliminates atomicAdd/threadfence_block; DB=2 uses 1 barrier/tile, DB=1 releases non-zero warps before stores.
+    return ws_smem_db<Type, GU, NS, G, T, ws_part_db<Type, GU, NS, G, T>()>();
 }
 template<int Type, bool GU, int NS, int G, int T = 1>
 __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_t up_offset, size_t offset, const uint16_t* x,
@@ -764,17 +763,16 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
     static_assert(!GU || T == 1, "gu items are one tile");
     constexpr int BLOCKS = GU ? 20 : 9, RB = BLOCKS * Fmt<Type>::bytes, SLOT = ws_slot<Type, GU, T>();
     constexpr int PER = GU ? 2304 / 8 : 5120 / (16 * T);
+    constexpr int DB = ws_part_db<Type, GU, NS, G, T>();
+    constexpr int PART_STRIDE = T * 3 * 4 * 32;
     static_assert(SLOT % 16 == 0 && (8 * RB) % 16 == 0, "bulk copy granularity");
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* ring = smem;
     uint64_t* sel = reinterpret_cast<uint64_t*>(smem + NS * SLOT);
-    float* part = reinterpret_cast<float*>(sel + ws_selectors<Type>());           // [NS][T][4 roles][4][32]
-    uint64_t* full = reinterpret_cast<uint64_t*>(part + NS * T * 4 * 4 * 32);
+    float* part = reinterpret_cast<float*>(sel + ws_selectors<Type>());           // [G][DB][T][3 roles][4][32]
+    uint64_t* full = reinterpret_cast<uint64_t*>(part + G * DB * PART_STRIDE);
     uint64_t* empty = full + NS;
-    unsigned* done = reinterpret_cast<unsigned*>(empty + NS);
-    // seq[slot]: the CTA-local item whose load is armed in the slot's current mbarrier phase. A consumer waits for it
-    // before the parity wait, so it never tests a phase two ahead (which parity cannot distinguish).
-    volatile int* seq = reinterpret_cast<volatile int*>(done + NS);
+    volatile int* seq = reinterpret_cast<volatile int*>(empty + NS);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int items = w.count * PER;
     const int mine = items > int(blockIdx.x) ? (items - 1 - int(blockIdx.x)) / int(gridDim.x) + 1 : 0;
@@ -783,7 +781,7 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
         for (int e = threadIdx.x; e < ws_selectors<Type>(); e += blockDim.x) sel[e] = table[e];
     }
     if (threadIdx.x == 0) {
-        for (int s = 0; s < NS; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 4); done[s] = 0; seq[s] = -1; }
+        for (int s = 0; s < NS; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 4); seq[s] = -1; }
         WS_ASM("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
@@ -809,6 +807,8 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
         return;
     }
     const int group = warp >> 2, wg = warp & 3, gid = lane >> 2, c = lane & 3;
+    const int bar_id = 1 + group;
+    float* sp_base = part + group * DB * PART_STRIDE;
     for (int j = group, t = 0; j < mine; j += G, ++t) {
         const int item = int(blockIdx.x) + j * int(gridDim.x);
         const Desc g = w.g[item / PER];
@@ -824,34 +824,41 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
             const uint8_t* ra = ring + slot * SLOT + (16 * tt + gid) * RB;
             ws_rows<Type, BLOCKS>(ra, ra + 8 * RB, xr, valid, c, role, sel, nullptr, acc[tt]);
         }
-        // Role r's partial is warp r's partial of mma_rows; the last of the four reduces in role order.
-        float* sp = part + slot * T * 4 * 4 * 32;
-#pragma unroll
-        for (int tt = 0; tt < T; ++tt)
-#pragma unroll
-            for (int e = 0; e < 4; ++e) sp[((tt * 4 + role) * 4 + e) * 32 + lane] = acc[tt][e];
-        __threadfence_block();
         __syncwarp();
-        unsigned arrived = 0;
-        if (lane == 0) arrived = atomicAdd(done + slot, 1u);
-        arrived = __shfl_sync(0xffffffff, arrived, 0);
-        if (arrived == 3) {
-            __threadfence_block();
+        if (lane == 0) mbar_arrive(empty + slot);
+        float* sp = (DB == 2) ? (sp_base + (t & 1) * PART_STRIDE) : sp_base;
+        if (role != 0) {
+#pragma unroll
+            for (int tt = 0; tt < T; ++tt)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) sp[((tt * 3 + (role - 1)) * 4 + e) * 32 + lane] = acc[tt][e];
+        }
+        asm volatile("bar.sync %0, 128;" ::"r"(bar_id) : "memory");
+        float r[T][4];
+        if (role == 0) {
 #pragma unroll
             for (int tt = 0; tt < T; ++tt) {
-                const float* q = sp + tt * 4 * 4 * 32;
-                float r[4];
+                const float* q = sp + tt * 3 * 4 * 32;
 #pragma unroll
                 for (int e = 0; e < 4; ++e)
-                    r[e] = ((q[(0 * 4 + e) * 32 + lane] + q[(1 * 4 + e) * 32 + lane]) + q[(2 * 4 + e) * 32 + lane]) + q[(3 * 4 + e) * 32 + lane];
+                    r[tt][e] = ((acc[tt][e] + q[(0 * 4 + e) * 32 + lane]) + q[(1 * 4 + e) * 32 + lane]) + q[(2 * 4 + e) * 32 + lane];
+            }
+        }
+        if constexpr (DB == 1) {
+            // Release roles 1..3 immediately after role 0 reads sp, before expf/global stores.
+            asm volatile("bar.sync %0, 128;" ::"r"(bar_id) : "memory");
+        }
+        if (role == 0) {
+#pragma unroll
+            for (int tt = 0; tt < T; ++tt) {
                 if constexpr (GU) {
                     const int feature = (item % PER) * 8 + gid;
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const int n = 2 * c + e;
                         if (n >= g.tokens) continue;
-                        const float v = fminf(bf16r(r[e]), 10.f);
-                        const float u = fminf(fmaxf(bf16r(r[e + 2]), -10.f), 10.f);
+                        const float v = fminf(bf16r(r[tt][e]), 10.f);
+                        const float u = fminf(fmaxf(bf16r(r[tt][e + 2]), -10.f), 10.f);
                         const float sig = v >= 0 ? 1.f / (1.f + expf(-v)) : expf(v) / (1.f + expf(v));
                         const int slotr = g.offset + n;
                         const float a = bf16r(v * sig * u * routing[slotr]);
@@ -862,14 +869,11 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) ws_kernel(WsWork w, size_
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
                         const int n = 2 * c + (e & 1);
-                        if (n < g.tokens) parts[int64_t(slots[g.offset + n]) * 5120 + row + (e >= 2 ? 8 : 0)] = bf16r(r[e]);
+                        if (n < g.tokens) parts[int64_t(slots[g.offset + n]) * 5120 + row + (e >= 2 ? 8 : 0)] = bf16r(r[tt][e]);
                     }
                 }
             }
-            if (lane == 0) done[slot] = 0;
-            __syncwarp();
         }
-        if (lane == 0) mbar_arrive(empty + slot);
     }
 }
 template<int Type, bool GU, int NS, int G, int T = 1>
@@ -1024,6 +1028,7 @@ __global__ void __launch_bounds__(32 * (4 * G + 1), 1) wsf_kernel(WsWork w, size
             if (lane == 0) done[slot] = 0;
             __syncwarp();
         }
+        __syncwarp();
         if (lane == 0) mbar_arrive(empty + slot);
     }
 }
@@ -1154,7 +1159,7 @@ cudaError_t expert_grouped_gpu(const VerifyExpertGroup* groups, int count, uint3
                     case 22: ws_launch<22, true, 3, 2>(ws, up_offset, 0, xs, token_rows, routing, slots, act, parts, stream); break;
                 }
                 switch (down_type) {
-                    case 11: ws_launch<11, false, 5, 3, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
+                    case 11: ws_launch<11, false, 6, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
                     case 16: ws_launch<16, false, 8, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
                     case 17: ws_launch<17, false, 7, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;
                     case 18: ws_launch<18, false, 5, 4, 1>(ws, 0, down_offset, act, token_rows, routing, slots, act, parts, stream); break;

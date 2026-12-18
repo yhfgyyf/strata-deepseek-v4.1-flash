@@ -113,8 +113,9 @@ __device__ void gu_rows(const uint8_t* gate,const uint8_t* up,bool shared,int64_
     float g[N]{},u[N]{};const float* xs[N];
     #pragma unroll
     for(int n=0;n<N;++n)xs[n]=x+int64_t(j.token(first+n))*5120;
-    // Weights of 8 iterations are loaded before their products (more loads in flight); products and order unchanged.
-    constexpr int U=8;
+    // Weights of U iterations are loaded before their products (fits 64-reg cap with 0 local spills);
+    // products and accumulation order remain bit-identical.
+    constexpr int U = (N <= 4) ? 4 : 2;
     #pragma unroll 1
     for(int col0=lane*2;col0<5120;col0+=64*U){
         float2 gv[U],uv[U];
@@ -170,7 +171,8 @@ __device__ void gu_rows_halves(const uint8_t* gate,const uint8_t* up,uint8_t* gs
     float g[N]{},u[N]{};const float* xs[N];
     #pragma unroll
     for(int n=0;n<N;++n)xs[n]=x+int64_t(j.token(first+n))*5120;
-    constexpr int U=8;
+    // Staged in SMEM: U=2 (N<=4) or U=1 (N>=5) keeps 64-reg __launch_bounds__(128,8) at 0 local spills.
+    constexpr int U = (N <= 4) ? 2 : 1;
     #pragma unroll 1
     for(int half=0;half<2;++half){
         __syncwarp();

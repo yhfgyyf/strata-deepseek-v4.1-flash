@@ -27,8 +27,24 @@ bool fused_hc_rms_enabled(){
     static const bool on=[]{const char* v=std::getenv("STRATA_DS41_FUSED_HC_RMS");return !(v&&v[0]=='0');}();
     return on;
 }
+bool fused_hbf16_rms_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_FUSED_HBF16_RMS");return !(v&&v[0]=='0');}();
+    return on;
+}
+bool q5_ob_mma_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_Q5_OB_MMA");return !(v&&v[0]=='0');}();
+    return on;
+}
 bool seg0_kv_enabled(){
     static const bool on=[]{const char* v=std::getenv("STRATA_DS41_SEG0_KV");return !(v&&v[0]=='0');}();
+    return on;
+}
+bool fused_combine_post_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_FUSED_COMBINE_POST");return !(v&&v[0]=='0');}();
+    return on;
+}
+bool fused_rope_swa_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_FUSED_ROPE_SWA");return !(v&&v[0]=='0');}();
     return on;
 }
 std::atomic<bool> rms_q8_fused{true};
@@ -193,7 +209,13 @@ void Session::Impl::attention_input(int layer,int count,const std::function<void
     const bool keep_q8=x_q8_keep.load()&&runtime.options.arithmetic==Arithmetic::production&&runtime.options.dense_q8_1&&
         runtime.options.dense_q8_batch&&count>=2&&count<=8&&work.dense_input_q8_x;
     bool fused_x=false;
-    if(!active_h_bf16&&keep_q8&&rms_q8_fused.load()&&fused_hc_rms_enabled()&&!capture.enabled()){
+    bool prepared_bf_x=false;
+    if(active_h_bf16&&runtime.options.arithmetic==Arithmetic::production&&fused_hbf16_rms_enabled()&&!capture.enabled()){
+        uint16_t* bf_dst=(count>8&&work.max_bf_input_cols>=5120)?work.bf_input:nullptr;
+        fused_x=hc_pre_rms_hbf16_gpu(active_h_bf16,work.pre,static_cast<const float*>(runtime.tensor(layer,"attn_norm").data),
+            work.x,bf_dst,5120,count,g.norm_eps,stream)==cudaSuccess;
+        if(fused_x&&bf_dst)prepared_bf_x=true;
+    }else if(!active_h_bf16&&keep_q8&&rms_q8_fused.load()&&fused_hc_rms_enabled()&&!capture.enabled()){
         fused_x=hc_pre_rms_bf16_q8_gpu(work.h,work.pre,static_cast<const float*>(runtime.tensor(layer,"attn_norm").data),
             work.x,work.dense_input_q8_x,5120,count,g.norm_eps,stream)==cudaSuccess;
         if(fused_x)runtime.q8_note(0,work.x,count);
@@ -210,9 +232,9 @@ void Session::Impl::attention_input(int layer,int count,const std::function<void
     dump("attn_norm-"+std::to_string(layer),work.x,{count,5120});
     if(before_q)before_q();
     // x's Q8_1 is kept for attn_kv (same x): one quantization for both projections.
-    runtime.matmul(runtime.tensor(layer,"attn_q_a"),work.x,work.qr,count,work,0,0,0,0,true,false,keep_q8?(fused_x?2:1):0);
+    runtime.matmul(runtime.tensor(layer,"attn_q_a"),work.x,work.qr,count,work,0,0,0,0,true,false,keep_q8?(fused_x?2:1):0,prepared_bf_x);
     if(precompute_kv){
-        runtime.matmul(runtime.tensor(layer,"attn_kv"),work.x,work.kv,count,work,0,0,0,0,true,false,keep_q8?2:0);
+        runtime.matmul(runtime.tensor(layer,"attn_kv"),work.x,work.kv,count,work,0,0,0,0,true,false,keep_q8?2:0,prepared_bf_x);
         gpu_check((runtime.options.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(work.kv,static_cast<const float*>(runtime.tensor(layer,"attn_kv_a_norm").data),work.kv,512,count,g.norm_eps,stream));
     }
     const bool fused_r=keep_q8&&rms_q8_fused.load()&&rms_bf16_q8_gpu(work.qr,static_cast<const float*>(runtime.tensor(layer,"attn_q_a_norm").data),
@@ -237,6 +259,7 @@ void Session::Impl::attention_output(int layer,int count,bool with_routes) {
     const auto& wb=runtime.tensor(layer,"attn_output_b");
     const bool direct_qbf=attn_derope_in_qbf;
     attn_derope_in_qbf=false;
+    bool defer_branch_round=false;
     if(direct_qbf){
         const float alpha=1.f,beta=0.f;
         const uint16_t* wo_bf=nullptr;
@@ -272,22 +295,30 @@ void Session::Impl::attention_output(int layer,int count,bool with_routes) {
             wb_bf,CUDA_R_16BF,8192,work.bf_input,CUDA_R_16BF,8192,&beta,work.branch,CUDA_R_32F,5120,
             CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
         if(stb!=CUBLAS_STATUS_SUCCESS)throw std::runtime_error("DeepSeek attn_output_b direct status="+std::to_string(stb));
-        gpu_check(round_bf16_gpu(work.branch,int64_t(count)*5120,stream));
+        defer_branch_round=active_h_bf16&&fused_hbf16_rms_enabled()&&!capture.enabled();
+        if(!defer_branch_round)gpu_check(round_bf16_gpu(work.branch,int64_t(count)*5120,stream));
     }else{
         const bool grouped=output_a_batch_enabled.load()&&wo.packed_bf16&&wo.cols==4096&&wo.rows==8192&&
             runtime.options.arithmetic==Arithmetic::production&&runtime.options.dense_q8_1&&runtime.options.dense_q8_batch&&
             kernels::native_deepseek_output_a_batch(wo.type,wo.data,work.q,work.dense_weight,work.o_low,count,stream);
-        // Grouped output A: its BF16 rounding and output B's Q8_1 input in one kernel (kept slot 1, bitwise the same).
-        const bool round_q8=grouped&&x_q8_keep.load()&&rms_q8_fused.load()&&work.dense_input_q8_r&&runtime.options.dense_q8_1&&
-            runtime.options.dense_q8_batch&&count>=2&&count<=8&&wb.packed_bf16;
-        if(round_q8){
-            // dense_input_q8_r holds 8 x 5120/32 blocks; output B's input is 8192 wide, so it uses dense_input_q8 itself.
-            kernels::native_round_quantize_q8_1(work.o_low,work.dense_input_q8,8192,count,stream);
+        const bool use_q5_ob_mma=q5_ob_mma_enabled()&&grouped&&runtime.options.arithmetic==Arithmetic::production&&
+            count>=6&&count<=8&&wb.packed_bf16&&wb.type==13&&wb.rows==5120&&wb.cols==8192&&!capture.enabled();
+        if(use_q5_ob_mma){
+            // BF16 HMMA consumes unrounded o_low directly (inline BF16 round + exact sx), skipping native_round_quantize_q8_1 & q5_rows.
+            gpu_check(q5k_bf16_mma_gpu(wb.data,work.o_low,work.branch,5120,8192,count,8192,5120,true,stream));
+        }else{
+            // Grouped output A: its BF16 rounding and output B's Q8_1 input in one kernel (kept slot 1, bitwise the same).
+            const bool round_q8=grouped&&x_q8_keep.load()&&rms_q8_fused.load()&&work.dense_input_q8_r&&runtime.options.dense_q8_1&&
+                runtime.options.dense_q8_batch&&count>=2&&count<=8&&wb.packed_bf16;
+            if(round_q8){
+                // dense_input_q8_r holds 8 x 5120/32 blocks; output B's input is 8192 wide, so it uses dense_input_q8 itself.
+                kernels::native_round_quantize_q8_1(work.o_low,work.dense_input_q8,8192,count,stream);
+            }
+            else if(grouped)gpu_check(round_bf16_gpu(work.o_low,int64_t(count)*8192,stream));
+            else for(int group=0;group<8;++group)runtime.matmul(wo,work.q+group*4096,work.o_low+group*1024,count,work,
+                1024,32768,8192,int64_t(group)*1024*4096);
+            runtime.matmul(wb,work.o_low,work.branch,count,work,0,0,0,0,true,round_q8);
         }
-        else if(grouped)gpu_check(round_bf16_gpu(work.o_low,int64_t(count)*8192,stream));
-        else for(int group=0;group<8;++group)runtime.matmul(wo,work.q+group*4096,work.o_low+group*1024,count,work,
-            1024,32768,8192,int64_t(group)*1024*4096);
-        runtime.matmul(wb,work.o_low,work.branch,count,work,0,0,0,0,true,round_q8);
     }
     dump("attn_out-"+std::to_string(layer),work.branch,{count,5120});
     auto mixes=[&](const char* stage,float* pre){
@@ -303,7 +334,7 @@ void Session::Impl::attention_output(int layer,int count,bool with_routes) {
                 g.norm_eps,g.hc_eps,g.sinkhorn_iters,0,stream));
         }
     };
-    if(active_h_bf16)gpu_check(hc_post_hbf16_gpu(active_h_bf16,work.branch,work.post,work.comb,active_h_bf16,5120,count,stream));
+    if(active_h_bf16)gpu_check(hc_post_hbf16_gpu(active_h_bf16,work.branch,work.post,work.comb,active_h_bf16,5120,count,stream,defer_branch_round));
     else gpu_check((runtime.options.arithmetic==Arithmetic::production?hc_post_bf16_gpu:hc_post_gpu)(work.h,work.branch,work.post,work.comb,work.h,5120,count,stream));
     dump("hc_attn_post-"+std::to_string(layer),work.h,{count,4,5120});
     mixes("ffn",work.pre);
@@ -311,7 +342,13 @@ void Session::Impl::attention_output(int layer,int count,bool with_routes) {
     const bool want_ffn_q8=x_q8_keep.load()&&rms_q8_fused.load()&&runtime.options.arithmetic==Arithmetic::production&&
         runtime.options.dense_q8_1&&runtime.options.dense_q8_batch&&count>=2&&count<=8&&work.dense_input_q8_x;
     bool fused_ffn=false;
-    if(!active_h_bf16&&want_ffn_q8&&fused_hc_rms_enabled()&&!capture.enabled()){
+    ffn_bf_x_ready=false;
+    if(active_h_bf16&&runtime.options.arithmetic==Arithmetic::production&&fused_hbf16_rms_enabled()&&!capture.enabled()){
+        uint16_t* bf_dst=(count>8&&work.max_bf_input_cols>=5120)?work.bf_input:nullptr;
+        fused_ffn=hc_pre_rms_hbf16_gpu(active_h_bf16,work.attn_pre,static_cast<const float*>(runtime.tensor(layer,"ffn_norm").data),
+            work.x,bf_dst,5120,count,g.norm_eps,stream)==cudaSuccess;
+        if(fused_ffn&&bf_dst)ffn_bf_x_ready=true;
+    }else if(!active_h_bf16&&want_ffn_q8&&fused_hc_rms_enabled()&&!capture.enabled()){
         fused_ffn=hc_pre_rms_bf16_q8_gpu(work.h,work.attn_pre,static_cast<const float*>(runtime.tensor(layer,"ffn_norm").data),
             work.x,work.dense_input_q8_x,5120,count,g.norm_eps,stream)==cudaSuccess;
     }
@@ -323,7 +360,7 @@ void Session::Impl::attention_output(int layer,int count,bool with_routes) {
             g.norm_eps,stream)==cudaSuccess;
         if(!fused_ffn)gpu_check((runtime.options.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(work.x,static_cast<const float*>(runtime.tensor(layer,"ffn_norm").data),work.x,5120,count,g.norm_eps,stream));
     }
-    runtime.q8_note(0,fused_ffn?work.x:nullptr,fused_ffn?count:0);
+    runtime.q8_note(0,(want_ffn_q8&&fused_ffn)?work.x:nullptr,(want_ffn_q8&&fused_ffn)?count:0);
     dump("ffn_norm-"+std::to_string(layer),work.x,{count,5120});
     if(with_routes)runtime.route(layer,count,work,2);
 }
@@ -355,21 +392,29 @@ void Session::Impl::attention(int layer,int count,int64_t start,bool kv_precompu
             x_q8_keep.load()&&runtime.q8_source[0]==work.x&&runtime.q8_tokens[0]==count?2:0);
         gpu_check((runtime.options.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(work.kv,static_cast<const float*>(runtime.tensor(layer,"attn_kv_a_norm").data),work.kv,512,count,g.norm_eps,stream));
     }
-    const bool kv_fused=fused_rope(work.kv,nullptr,work.kv_bf,1,512,false);
-    if(!kv_fused){gpu_check(rotate_gpu(work.kv,1,512,count,start,g,own.compression!=0,false,stream));runtime.round(work.kv,int64_t(count)*512);}
-    dump("kv-"+std::to_string(layer),work.kv,{count,512});
     const int ring_begin=(start-previous)%128;
-    if(runtime.options.arithmetic==Arithmetic::f32) {
-        copy_window(reinterpret_cast<uint8_t*>(work.temp_swa_float),reinterpret_cast<const uint8_t*>(swa.values),ring_begin,previous,512*4,stream);
-        gpu_check(cudaMemcpyAsync(work.temp_swa_float+int64_t(previous)*512,work.kv,int64_t(count)*512*4,cudaMemcpyDeviceToDevice,stream));
-    }else {
+    const bool fuse_kv_pack=fused_rope_swa_enabled()&&production&&!capture.enabled()&&count<=128&&
+        rope_shared_fused_enabled_value();
+    if(fuse_kv_pack){
         copy_window(work.temp_swa,swa.packed,ring_begin,previous,528,stream);
-        // The window-slot kernel also writes the pack targets previous..previous+count-1 (no host vector + H2D).
-        gpu_check(window_slots_gpu(work.swa_slots,count,previous,stream,work.write_slots));
-        if(!kv_fused)gpu_check(float_to_bf16_gpu(work.kv,work.kv_bf,int64_t(count)*512,stream));
-        gpu_check(pack_swa_gpu(work.kv_bf,work.write_slots,count,512,contiguous(work.temp_swa,work.max_tokens+128,528,32),stream));
+        gpu_check(window_slots_gpu(work.swa_slots,count,previous,stream));
+        gpu_check(rope_pack_swa_gpu(work.kv,work.temp_swa,count,previous,start,g,own.compression!=0,stream));
+    }else{
+        const bool kv_fused=fused_rope(work.kv,nullptr,work.kv_bf,1,512,false);
+        if(!kv_fused){gpu_check(rotate_gpu(work.kv,1,512,count,start,g,own.compression!=0,false,stream));runtime.round(work.kv,int64_t(count)*512);}
+        dump("kv-"+std::to_string(layer),work.kv,{count,512});
+        if(runtime.options.arithmetic==Arithmetic::f32) {
+            copy_window(reinterpret_cast<uint8_t*>(work.temp_swa_float),reinterpret_cast<const uint8_t*>(swa.values),ring_begin,previous,512*4,stream);
+            gpu_check(cudaMemcpyAsync(work.temp_swa_float+int64_t(previous)*512,work.kv,int64_t(count)*512*4,cudaMemcpyDeviceToDevice,stream));
+        }else {
+            copy_window(work.temp_swa,swa.packed,ring_begin,previous,528,stream);
+            // The window-slot kernel also writes the pack targets previous..previous+count-1 (no host vector + H2D).
+            gpu_check(window_slots_gpu(work.swa_slots,count,previous,stream,work.write_slots));
+            if(!kv_fused)gpu_check(float_to_bf16_gpu(work.kv,work.kv_bf,int64_t(count)*512,stream));
+            gpu_check(pack_swa_gpu(work.kv_bf,work.write_slots,count,512,contiguous(work.temp_swa,work.max_tokens+128,528,32),stream));
+        }
+        if(runtime.options.arithmetic==Arithmetic::f32)gpu_check(window_slots_gpu(work.swa_slots,count,previous,stream));
     }
-    if(runtime.options.arithmetic==Arithmetic::f32)gpu_check(window_slots_gpu(work.swa_slots,count,previous,stream));
     GlobalCache* compressed=nullptr;int rows=0;
     if(own.compression) {
         if(own.owns_global())compression(layer,count,start,false);
@@ -503,11 +548,15 @@ void Session::Impl::local_layers(int count,int64_t start,int first,int last,bool
         // Keep route() outside segment 1 so route_stream async D2H still overlaps with shared_graphs.
         runtime.decode_segment(1,layer,count,work,graph_eligible && count>=2,[&]{attention_output(layer,count,false);});
         if(keep_q8_seg && (runtime.decode_segment_mask&2))runtime.q8_note(0,work.x,count);
+        const bool fuse_hc_post=fused_combine_post_enabled()&&(!prefill||(ced&&layer>=20))&&!capture.enabled()&&
+            runtime.options.arithmetic==Arithmetic::production;
         runtime.moe(layer,count,work,counters,prefill?(ced&&layer>=20?1:0):2,
-            transaction_active&&transaction_routes_deferred&&!prefill?&transaction_routes[layer]:nullptr,false);
+            transaction_active&&transaction_routes_deferred&&!prefill?&transaction_routes[layer]:nullptr,false,fuse_hc_post);
         if(ced&&last_encoder_chunk&&layer<20)runtime.experts->encoder_layer_done(layer,stream,counters);
-        dump("ffn_out-"+std::to_string(layer),work.branch,{count,5120});
-        gpu_check((runtime.options.arithmetic==Arithmetic::production?hc_post_bf16_gpu:hc_post_gpu)(work.h,work.branch,work.post,work.comb,work.h,5120,count,stream));
+        if(!fuse_hc_post){
+            dump("ffn_out-"+std::to_string(layer),work.branch,{count,5120});
+            gpu_check((runtime.options.arithmetic==Arithmetic::production?hc_post_bf16_gpu:hc_post_gpu)(work.h,work.branch,work.post,work.comb,work.h,5120,count,stream));
+        }
         dump("l_last-"+std::to_string(layer),work.h,{count,4,5120});
         if(hooks && layer==last-1)hooks->last_block_end();
         if(layer<20)counters.encoder_token_layers+=count;else counters.decoder_token_layers+=count;
@@ -518,8 +567,10 @@ void Session::Impl::local_layers(int count,int64_t start,int first,int last,bool
 }
 std::vector<float> Session::Impl::logits(int count,bool all) {
     if(peer){
-        DeviceScope selected(peer->runtime.device);peer->greedy_capture=greedy_capture;
-        auto result=peer->logits(count,all);last_greedy=peer->last_greedy;return result;
+        DeviceScope selected(peer->runtime.device);peer->greedy_capture=greedy_capture;peer->topk_capture=topk_capture;
+        auto result=peer->logits(count,all);last_greedy=peer->last_greedy;
+        last_topk_ids=peer->last_topk_ids;last_topk_vals=peer->last_topk_vals;last_topk_status=peer->last_topk_status;
+        return result;
     }
     const auto stream=runtime.stream.value;const auto& g=runtime.model.geometry();
     gpu_check((runtime.options.arithmetic==Arithmetic::production?hc_pre_bf16_gpu:hc_pre_gpu)(work.h,work.pre,work.x,5120,count,stream));
@@ -527,11 +578,16 @@ std::vector<float> Session::Impl::logits(int count,bool all) {
     gpu_check((runtime.options.arithmetic==Arithmetic::production?rms_bf16_gpu:rms_gpu)(work.x,static_cast<const float*>(runtime.weights->at("output_norm.weight").data),work.x,5120,count,g.norm_eps,stream));
     dump("result_norm",work.x,{count,5120});
     const int rows=all||capture.enabled()?count:1;
-    std::vector<float> result(int64_t(rows)*129280);
     const bool greedy=greedy_capture&&all&&rows<=8;
+    const bool topk=topk_capture&&!greedy&&all&&rows<=8&&work.topk_vals!=nullptr;
+    const bool skip_d2h=skip_logits_d2h&&(greedy||topk)&&!capture.enabled()&&!peer;
+    std::vector<float> result;
+    if(!skip_d2h)result.resize(int64_t(rows)*129280);
     last_greedy.clear();if(greedy)last_greedy.resize(rows);
+    last_topk_ids.clear();last_topk_vals.clear();last_topk_status.clear();
+    if(topk){last_topk_ids.resize(rows*kTargetTopK);last_topk_vals.resize(rows*kTargetTopK);last_topk_status.resize(rows);}
     const float* input=rows==count?work.x:work.x+int64_t(count-1)*5120;
-    const bool staged=pinned_logits_enabled.load()&&rows<=8&&rows<=work.max_logit_tokens;
+    const bool staged=!skip_d2h&&pinned_logits_enabled.load()&&rows<=8&&rows<=work.max_logit_tokens;
     if(staged&&!pinned_logits){
         float* p=nullptr;gpu_check(cudaMallocHost(&p,size_t(8)*129280*4));pinned_logits.reset(p);
     }
@@ -539,8 +595,16 @@ std::vector<float> Session::Impl::logits(int count,bool all) {
         const int nt=std::min(work.max_logit_tokens,rows-first);
         runtime.matmul(runtime.weights->at("output.weight"),input+int64_t(first)*5120,work.logits,nt,work,0,0,0,0,false);
         if(greedy)gpu_check(target_greedy_gpu(work.logits,work.ids,129280,nt,stream));
-        gpu_check(cudaMemcpyAsync((staged?pinned_logits.get():result.data())+int64_t(first)*129280,work.logits,int64_t(nt)*129280*4,cudaMemcpyDeviceToHost,stream));
+        if(topk)gpu_check(target_topk_gpu(work.logits,work.topk_part_vals,work.topk_part_ids,work.topk_part_bad,
+                                          work.topk_vals,work.topk_ids,work.topk_status,129280,nt,stream));
+        if(!skip_d2h)
+            gpu_check(cudaMemcpyAsync((staged?pinned_logits.get():result.data())+int64_t(first)*129280,work.logits,int64_t(nt)*129280*4,cudaMemcpyDeviceToHost,stream));
         if(greedy)gpu_check(cudaMemcpyAsync(last_greedy.data()+first,work.ids,nt*sizeof(int),cudaMemcpyDeviceToHost,stream));
+        if(topk){
+            gpu_check(cudaMemcpyAsync(last_topk_ids.data()+first*kTargetTopK,work.topk_ids,nt*kTargetTopK*sizeof(int32_t),cudaMemcpyDeviceToHost,stream));
+            gpu_check(cudaMemcpyAsync(last_topk_vals.data()+first*kTargetTopK,work.topk_vals,nt*kTargetTopK*sizeof(float),cudaMemcpyDeviceToHost,stream));
+            gpu_check(cudaMemcpyAsync(last_topk_status.data()+first,work.topk_status,nt*sizeof(int),cudaMemcpyDeviceToHost,stream));
+        }
     }
     gpu_check(cudaStreamSynchronize(stream));
     if(staged)std::memcpy(result.data(),pinned_logits.get(),size_t(rows)*129280*4);

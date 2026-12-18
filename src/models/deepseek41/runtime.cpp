@@ -106,6 +106,12 @@ void Workspace::extras(WorkspaceLayout& memory,const RuntimeOptions& options) {
     }
     if(options.engram_pipeline)engram_input=memory.alloc<uint16_t>(uint64_t(max_tokens)*6144);
     if(options.expert_pipeline)for(auto& bf:expert_ahead)bf=memory.alloc<uint16_t>(5120*2304);
+    topk_part_vals=memory.alloc<float>(8ull*kTargetTopKParts*kTargetTopK);
+    topk_part_ids=memory.alloc<int>(8ull*kTargetTopKParts*kTargetTopK);
+    topk_part_bad=memory.alloc<int>(8ull*kTargetTopKParts);
+    topk_vals=memory.alloc<float>(8ull*kTargetTopK);
+    topk_ids=memory.alloc<int>(8ull*kTargetTopK);
+    topk_status=memory.alloc<int>(8ull);
 }
 uint64_t Workspace::bytes_needed(int tokens,const RuntimeOptions& options,bool vision) {
     Workspace work;WorkspaceLayout memory;
@@ -304,7 +310,7 @@ void Runtime::Impl::round(float* x,uint64_t n) {
 }
 void matrix_product(const Matrix& m,const float* x,float* out,int tokens,cublasHandle_t blas,cudaStream_t stream,
                     uint16_t* bf_input,Arithmetic arithmetic,int rows,int64_t ldx,int64_t ldy,
-                    uint64_t weight_offset,bool round_output,bool verify_batch,int bf_scratch_cols) {
+                    uint64_t weight_offset,bool round_output,bool verify_batch,int bf_scratch_cols,bool prepared_bf_input) {
     const int n=rows ? rows : m.rows,k=m.cols;
     if (!ldx) ldx=k;
     if (!ldy) ldy=n;
@@ -336,7 +342,7 @@ void matrix_product(const Matrix& m,const float* x,float* out,int tokens,cublasH
                     static_cast<const float*>(weights),k,x,ldx,&beta,out,ldy);
         }
         else {
-            gpu_check(to_bf16_strided_gpu(x,bf_input,tokens,k,ldx,stream));
+            if (!prepared_bf_input) gpu_check(to_bf16_strided_gpu(x,bf_input,tokens,k,ldx,stream));
             // MoE projection output has an immediate BF16 boundary. Reuse the
             // remaining input arena, with explicit capacity and contiguous output.
             if(round_output && arithmetic==Arithmetic::production && ldy==n && k+n<=bf_scratch_cols &&
@@ -359,7 +365,7 @@ void matrix_product(const Matrix& m,const float* x,float* out,int tokens,cublasH
     }
 }
 void Runtime::Impl::matmul(const Matrix& m,const float* x,float* out,int tokens,Workspace& w,
-                          int rows,int64_t ldx,int64_t ldy,uint64_t weight_offset,bool round_output,bool prepared_q8_input,int x_q8) {
+                          int rows,int64_t ldx,int64_t ldy,uint64_t weight_offset,bool round_output,bool prepared_q8_input,int x_q8,bool prepared_bf_input) {
     if(prepared_q8_input&&(!m.packed_bf16||m.type!=13||m.cols>8192||rows||weight_offset||
        !options.dense_q8_1||tokens<1||tokens>8||(tokens>1&&!options.dense_q8_batch)||(ldx&&ldx!=m.cols)))
         throw std::invalid_argument("DeepSeek prepared shared Q8 input contract");
@@ -406,7 +412,7 @@ void Runtime::Impl::matmul(const Matrix& m,const float* x,float* out,int tokens,
             prefill::LedgerScope expand_trace(options.trace,"ds41.dense.expand");
             gpu_check(dequant_bf16_gpu(packed,m.type,w.dense_weight,uint64_t(n)*k,stream.value));
             Matrix expanded{w.dense_weight,30,n,k,uint64_t(n)*k};
-            matrix_product(expanded,x,out,tokens,blas,stream.value,w.bf_input,options.arithmetic,0,ldx,ldy,0,round_output,false,w.max_bf_input_cols);
+            matrix_product(expanded,x,out,tokens,blas,stream.value,w.bf_input,options.arithmetic,0,ldx,ldy,0,round_output,false,w.max_bf_input_cols,prepared_bf_input);
         }
         return;
     }
@@ -426,7 +432,7 @@ void Runtime::Impl::matmul(const Matrix& m,const float* x,float* out,int tokens,
         }
         return;
     }
-    matrix_product(m,x,out,tokens,blas,stream.value,w.bf_input,options.arithmetic,rows,ldx,ldy,weight_offset,round_output,options.target_verify_batch,w.max_bf_input_cols);
+    matrix_product(m,x,out,tokens,blas,stream.value,w.bf_input,options.arithmetic,rows,ldx,ldy,weight_offset,round_output,options.target_verify_batch,w.max_bf_input_cols,prepared_bf_input);
 }
 Runtime::Runtime(const std::string& main,const RuntimeOptions& options,const std::string& draft,const std::string& vision)
 {

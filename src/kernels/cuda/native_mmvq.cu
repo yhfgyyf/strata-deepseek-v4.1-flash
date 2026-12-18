@@ -1425,6 +1425,48 @@ __global__ void native_mmvq_multi_two_warp_kernel(const typename F::Block* __res
     }
 }
 
+// Four warps per single row (Grid = n_out, 1 row/block): bit-exact warp order 0+1+2+3,
+// halves accumulator registers and doubles SM occupancy/grid for small n_out (e.g. attn_kv 512, attn_q_a 1280).
+template<typename F, int N>
+__launch_bounds__(128, STRATA_TWO_WARP_MINB)
+__global__ void native_mmvq_multi_four_warp_1row_kernel(const typename F::Block* __restrict__ w,
+    const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out, bool round = false) {
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int row = int(blockIdx.x);
+    if (row >= n_out) return;
+    const int blocks = n_in / F::DIV, stride = n_in / Q8K;
+    const int tid = lane + 32 * warp;
+    const int qs = F::kqs(tid);
+    float values[N]{};
+    for (int base = 0; base < blocks; base += F::BPI) {
+        const int k = base + tid / F::T;
+        if (k < blocks) {
+            const auto weight = F::load(w + size_t(row) * blocks + k, qs);
+            #pragma unroll
+            for (int t = 0; t < N; ++t) values[t] += F::apply(weight, x + size_t(t) * stride + k * F::KBY, qs);
+        }
+    }
+    __shared__ float partial[3][N][32];
+    if (warp) {
+        #pragma unroll
+        for (int t = 0; t < N; ++t) partial[warp - 1][t][lane] = values[t];
+    }
+    __syncthreads();
+    if (warp) return;
+    #pragma unroll
+    for (int t = 0; t < N; ++t) {
+        float sum = values[t] + partial[0][t][lane];
+        sum += partial[1][t][lane];
+        sum += partial[2][t][lane];
+        sum = warp_sum(sum);
+        if (lane == 0) y[size_t(t) * n_out + row] = round ? __bfloat162float(__float2bfloat16_rn(sum)) : sum;
+    }
+}
+bool mmvq_q8_1row_enabled() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_Q8_1ROW"); return !v || v[0] != '0'; }();
+    return on;
+}
+
 // Q5_K two-warp layout with R rows per warp (exact): every row keeps the two-warp kernel's accumulation order and
 // reduction, but the activation words of each (column, k) are loaded once for the warp's R rows (the two-warp
 // kernel re-reads them per row from L1: LSU-bound at 66% on output_b).
@@ -1621,6 +1663,8 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
             if(!q5_rows_launch<NCOLS>(weights,x_q8_1,y,n_in,n_out,false,s))
                 native_mmvq_multi_two_warp_kernel<F,NCOLS><<<unsigned((n_out+1)/2),dim3(32,4),0,s>>>(w,x,y,n_in,n_out);
         }
+        else if (type == 8 && n_out <= 1280 && mmvq_q8_1row_enabled())
+            native_mmvq_multi_four_warp_1row_kernel<F,NCOLS><<<unsigned(n_out),dim3(32,4),0,s>>>(w,x,y,n_in,n_out,false);
         else native_mmvq_multi_two_warp_kernel<F,NCOLS><<<unsigned((n_out+1)/2),dim3(32,4),0,s>>>(w,x,y,n_in,n_out);
         return;
     }
@@ -2539,16 +2583,25 @@ __global__ void __launch_bounds__(KW * 32) q5k_mma_kernel(const Q5KBlock* __rest
         const uint32_t ua0 = sa_p[0], ua1 = sa_p[1], ua2 = sa_p[2];
         const uint32_t ub0 = sb_p[0], ub1 = sb_p[1], ub2 = sb_p[2];
         const float2 dma = __half22float2(A->dm), dmb = __half22float2(B->dm);
+        const int* qsa0 = reinterpret_cast<const int*>(A->qs);
+        const int* qsb0 = reinterpret_cast<const int*>(B->qs);
+        int qa0_a[4], qa1_a[4], qb0_a[4], qb1_a[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            qa0_a[p] = __ldg(qsa0 + p * 8 + c);
+            qa1_a[p] = __ldg(qsa0 + p * 8 + 4 + c);
+            qb0_a[p] = __ldg(qsb0 + p * 8 + c);
+            qb1_a[p] = __ldg(qsb0 + p * 8 + 4 + c);
+        }
         float sd[4] = {}, sm[4] = {};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int* qa = reinterpret_cast<const int*>(A->qs + (j / 2) * 32);
-            const int* qb = reinterpret_cast<const int*>(B->qs + (j / 2) * 32);
+            const int p = j >> 1;
             const int sh = 4 * (j & 1);
-            const int a0 = ((qa[c] >> sh) & 0x0F0F0F0F) | (((ha0 >> j) & 0x01010101) << 4);
-            const int a2 = ((qa[4 + c] >> sh) & 0x0F0F0F0F) | (((ha1 >> j) & 0x01010101) << 4);
-            const int a1 = ((qb[c] >> sh) & 0x0F0F0F0F) | (((hb0 >> j) & 0x01010101) << 4);
-            const int a3 = ((qb[4 + c] >> sh) & 0x0F0F0F0F) | (((hb1 >> j) & 0x01010101) << 4);
+            const int a0 = ((qa0_a[p] >> sh) & 0x0F0F0F0F) | (((ha0 >> j) & 0x01010101) << 4);
+            const int a2 = ((qa1_a[p] >> sh) & 0x0F0F0F0F) | (((ha1 >> j) & 0x01010101) << 4);
+            const int a1 = ((qb0_a[p] >> sh) & 0x0F0F0F0F) | (((hb0 >> j) & 0x01010101) << 4);
+            const int a3 = ((qb1_a[p] >> sh) & 0x0F0F0F0F) | (((hb1 >> j) & 0x01010101) << 4);
             const int* xq = reinterpret_cast<const int*>(xc[sb * 8 + j].qs);
             const int b0 = vb ? xq[c] : 0, b1 = vb ? xq[4 + c] : 0;
             int ci[4] = {0, 0, 0, 0};
@@ -3079,6 +3132,15 @@ bool native_mmvq_try_rounded(int ggml_type, const void* weights, const void* x_q
             !native_mmvq_multi_warp_selected(8, n_in, n_out, ncols, false))
             return false;
         const auto* w = static_cast<const Q80Block*>(weights);
+        if (n_out <= 1280 && mmvq_q8_1row_enabled()) {
+            switch (ncols) {
+#define R1(N) case N: native_mmvq_multi_four_warp_1row_kernel<F, N><<<unsigned(n_out), dim3(32, 4), 0, s>>>(w, x, y, n_in, n_out, true); break;
+                R1(2) R1(3) R1(4) R1(5) R1(6) R1(7) R1(8)
+#undef R1
+            }
+            launch_check();
+            return true;
+        }
         switch (ncols) {
 #define R(N) case N: native_mmvq_multi_two_warp_kernel<F, N><<<unsigned((n_out + 1) / 2), dim3(32, 4), 0, s>>>(w, x, y, n_in, n_out, nullptr, nullptr, true); break;
             R(2) R(3) R(4) R(5) R(6) R(7) R(8)

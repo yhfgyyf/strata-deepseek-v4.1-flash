@@ -275,6 +275,434 @@ __global__ void __launch_bounds__(256) draft_chain_lane_kernel(const void* w1,in
         }
     }
 }
+__device__ __forceinline__ uint64_t draft_double_radix_key(double v) {
+    if (v == 0.0) v = 0.0;
+    const uint64_t u = static_cast<uint64_t>(__double_as_longlong(v));
+    return u ^ ((u & 0x8000000000000000ull) ? 0xffffffffffffffffull : 0x8000000000000000ull);
+}
+__device__ __forceinline__ double radix_key_to_double(uint64_t k) {
+    const uint64_t u = k ^ ((k & 0x8000000000000000ull) ? 0x8000000000000000ull : 0xffffffffffffffffull);
+    return __longlong_as_double(static_cast<long long>(u));
+}
+__device__ __forceinline__ bool key_better(uint64_t ka, int ia, uint64_t kb, int ib) {
+    return ka > kb || (ka == kb && ia < ib);
+}
+template<int N>
+__device__ __forceinline__ void bitonic_sort_u64(uint64_t* s_key, int* s_tok, int tid) {
+    #pragma unroll
+    for (int size = 2; size <= N; size <<= 1) {
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int ixj = tid ^ stride;
+            if (tid < N && ixj > tid) {
+                const bool asc = ((tid & size) != 0);
+                const uint64_t ka = s_key[tid], kb = s_key[ixj];
+                const int ia = s_tok[tid], ib = s_tok[ixj];
+                const bool b_better = key_better(kb, ib, ka, ia);
+                if (asc ? !b_better : b_better) {
+                    s_key[tid] = kb; s_tok[tid] = ib;
+                    s_key[ixj] = ka; s_tok[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+template<bool BF>
+__global__ void __launch_bounds__(256) draft_chain_sample_stage1_kernel(
+    const void* w1, int w1_type, const uint8_t* w2, const float* head,
+    const int* ids, const int* input_inverse, int vocab, int step,
+    DraftSampleOut* out, const int* counts, kernels::SamplerParams p,
+    float* markov, float* bias, bool round, double* part_values, int* part_tokens) {
+    __shared__ float m[256];
+    __shared__ uint64_t s_key[256];
+    __shared__ int s_tok[256];
+    const int tid = int(threadIdx.x);
+    {
+        const int id = out->chain[step];
+        const int row = (id >= 0 && id < 129280) ? input_inverse[id] : -1;
+        float x = 0.0f;
+        if (row < 0) { if (tid == 0 && blockIdx.x == 0) atomicExch(&out->status, 1); }
+        else { x = embedding_value(w1, w1_type, int64_t(row) * 256 + tid); if (round) x = __bfloat162float(__float2bfloat16_rn(x)); }
+        m[tid] = x;
+        if (blockIdx.x == 0) markov[tid] = x;
+    }
+    __syncthreads();
+    uint64_t key = 0ull;
+    int token = INT_MAX;
+    const int v = int(blockIdx.x) * 256 + tid;
+    if (v < vocab) {
+        float y[32], partial[32];
+        uint32_t row_words[BF ? 1 : 68];
+        if constexpr (!BF) {
+            const uint4* r = reinterpret_cast<const uint4*>(w2 + int64_t(v) * 272);
+            #pragma unroll
+            for (int k = 0; k < 17; ++k) {
+                const uint4 u = __ldg(r + k);
+                row_words[4 * k] = u.x; row_words[4 * k + 1] = u.y;
+                row_words[4 * k + 2] = u.z; row_words[4 * k + 3] = u.w;
+            }
+        }
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if constexpr (BF) {
+                const uint4* r = reinterpret_cast<const uint4*>(w2 + int64_t(v) * 512 + w * 64);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint4 u = __ldg(r + k);
+                    const uint32_t q[4] = {u.x, u.y, u.z, u.w};
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int c = 8 * k + 2 * e;
+                        float s0 = 0; s0 += __uint_as_float(q[e] << 16) * m[32 * w + c]; y[c] = s0;
+                        float s1 = 0; s1 += __uint_as_float(q[e] & 0xffff0000u) * m[32 * w + c + 1]; y[c + 1] = s1;
+                    }
+                }
+            } else {
+                const int base = w * 34;
+                const uint32_t lo = row_words[base >> 2] >> (8 * (base & 3));
+                const uint32_t hi = row_words[(base + 1) >> 2] >> (8 * ((base + 1) & 3));
+                const float d = __half2float(__ushort_as_half(uint16_t((lo & 255) | ((hi & 255) << 8))));
+                #pragma unroll
+                for (int c = 0; c < 32; ++c) {
+                    const int idx = base + 2 + c;
+                    const float weight = d * int(int8_t(uint8_t(row_words[idx >> 2] >> (8 * (idx & 3)))));
+                    float s0 = 0; s0 += weight * m[32 * w + c]; y[c] = s0;
+                }
+            }
+            partial[w] = chain_tree32(y);
+        }
+        #pragma unroll
+        for (int w = 8; w < 32; ++w) partial[w] = 0.0f;
+        const float s = chain_tree32(partial);
+        bias[v] = s;
+        const float combined = __fadd_rn(head[v], s);
+        double value = -INFINITY;
+        if (isnan(combined) || combined == INFINITY) {
+            atomicExch(&out->status, 2);
+            value = -INFINITY;
+        } else {
+            value = double(combined);
+            const int count = counts ? counts[v] : 0;
+            if (count) {
+                value = value <= 0.0 ? value * double(p.penalty_repeat) : value / double(p.penalty_repeat);
+                value -= double(__fadd_rn(__fmul_rn(float(count), p.penalty_freq), p.penalty_present));
+                if (isnan(value) || value == INFINITY) { atomicExch(&out->status, 2); value = -INFINITY; }
+            }
+        }
+        key = draft_double_radix_key(value);
+        token = ids[v];
+    }
+    s_key[tid] = key; s_tok[tid] = token;
+    __syncthreads();
+    bitonic_sort_u64<256>(s_key, s_tok, tid);
+    const int k = min(vocab, (p.top_k <= 0 || p.top_k > 64) ? 64 : p.top_k);
+    if (tid < k) {
+        reinterpret_cast<uint64_t*>(part_values)[int64_t(blockIdx.x) * k + tid] = s_key[tid];
+        part_tokens[int64_t(blockIdx.x) * k + tid] = s_tok[tid];
+    }
+}
+__device__ __forceinline__ void warp_bitonic_merge32_kv(uint64_t& k, int& t, int lane, bool desc) {
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const uint32_t klo = __shfl_xor_sync(0xffffffffu, uint32_t(k), stride);
+        const uint32_t khi = __shfl_xor_sync(0xffffffffu, uint32_t(k >> 32), stride);
+        const uint64_t ok = uint64_t(klo) | (uint64_t(khi) << 32);
+        const int ot = __shfl_xor_sync(0xffffffffu, t, stride);
+        const bool want_better = (((lane & stride) == 0) == desc);
+        const bool o_better = key_better(ok, ot, k, t);
+        if (want_better ? o_better : !o_better) { k = ok; t = ot; }
+    }
+}
+__device__ __forceinline__ void warp_bitonic_sort32_kv(uint64_t& k, int& t, int lane, bool desc) {
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir_desc = ((lane & size) == 0) ? desc : !desc;
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint32_t klo = __shfl_xor_sync(0xffffffffu, uint32_t(k), stride);
+            const uint32_t khi = __shfl_xor_sync(0xffffffffu, uint32_t(k >> 32), stride);
+            const uint64_t ok = uint64_t(klo) | (uint64_t(khi) << 32);
+            const int ot = __shfl_xor_sync(0xffffffffu, t, stride);
+            const bool want_better = (((lane & stride) == 0) == dir_desc);
+            const bool o_better = key_better(ok, ot, k, t);
+            if (want_better ? o_better : !o_better) { k = ok; t = ot; }
+        }
+    }
+}
+__device__ __forceinline__ void warp_bitonic_merge32_kvb(uint64_t& k, int& t, int& b, int lane, bool desc) {
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const uint32_t klo = __shfl_xor_sync(0xffffffffu, uint32_t(k), stride);
+        const uint32_t khi = __shfl_xor_sync(0xffffffffu, uint32_t(k >> 32), stride);
+        const uint64_t ok = uint64_t(klo) | (uint64_t(khi) << 32);
+        const int ot = __shfl_xor_sync(0xffffffffu, t, stride);
+        const int ob = __shfl_xor_sync(0xffffffffu, b, stride);
+        const bool want_better = (((lane & stride) == 0) == desc);
+        const bool o_better = key_better(ok, ot, k, t);
+        if (want_better ? o_better : !o_better) { k = ok; t = ot; b = ob; }
+    }
+}
+__device__ __forceinline__ void warp_bitonic_sort32_kvb(uint64_t& k, int& t, int& b, int lane, bool desc) {
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir_desc = ((lane & size) == 0) ? desc : !desc;
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint32_t klo = __shfl_xor_sync(0xffffffffu, uint32_t(k), stride);
+            const uint32_t khi = __shfl_xor_sync(0xffffffffu, uint32_t(k >> 32), stride);
+            const uint64_t ok = uint64_t(klo) | (uint64_t(khi) << 32);
+            const int ot = __shfl_xor_sync(0xffffffffu, t, stride);
+            const int ob = __shfl_xor_sync(0xffffffffu, b, stride);
+            const bool want_better = (((lane & stride) == 0) == dir_desc);
+            const bool o_better = key_better(ok, ot, k, t);
+            if (want_better ? o_better : !o_better) { k = ok; t = ot; b = ob; }
+        }
+    }
+}
+__global__ void __launch_bounds__(256) draft_chain_sample_stage2_kernel(
+    const double* __restrict__ part_values, const int* __restrict__ part_tokens,
+    const int* __restrict__ ids, const int* __restrict__ inverse, int vocab,
+    const int* __restrict__ history, int history_size, int64_t position, int step,
+    DraftSampleOut* out, int* counts, kernels::SamplerParams p) {
+    // SoA 32-bit SMEM eliminates 64-bit bank conflicts; warp-shuffle handles all strides <= 16.
+    __shared__ uint32_t b0_khi[512];
+    __shared__ uint32_t b0_klo[512];
+    __shared__ int b0_tok[512];
+    __shared__ int b0_blk[512];
+    __shared__ uint32_t m_khi[64];
+    __shared__ uint32_t m_klo[64];
+    __shared__ int m_tok[64];
+    __shared__ uint32_t h_khi[64];
+    __shared__ uint32_t h_klo[64];
+    __shared__ int h_tok[64];
+    __shared__ double s_val[64];
+    __shared__ double s_prob[64];
+    __shared__ double s_sum;
+    __shared__ uint32_t s_tk_hi, s_tk_lo;
+    __shared__ int s_tt;
+    __shared__ int s_keep;
+    const uint64_t* part_keys = reinterpret_cast<const uint64_t*>(part_values);
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const int B = (vocab + 255) / 256;
+    const int k = min(vocab, (p.top_k <= 0 || p.top_k > 64) ? 64 : p.top_k);
+    uint64_t ak = 0ull;
+    int at = INT_MAX;
+    if (B == 1) {
+        if (tid < k) { ak = part_keys[tid]; at = part_tokens[tid]; }
+    } else {
+        // Step 1: Load 512 block-maxima in 2x256 passes; sort each 32-elem warp chunk in registers (0 barriers).
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int idx = u * 256 + tid;
+            uint64_t kk = 0ull; int tt = INT_MAX; int bb = -1;
+            if (idx < B) { kk = part_keys[int64_t(idx) * k]; tt = part_tokens[int64_t(idx) * k]; bb = idx; }
+            const bool desc32 = (((u * 8 + warp) & 1) == 0);
+            warp_bitonic_sort32_kvb(kk, tt, bb, lane, desc32);
+            b0_khi[idx] = uint32_t(kk >> 32);
+            b0_klo[idx] = uint32_t(kk);
+            b0_tok[idx] = tt;
+            b0_blk[idx] = bb;
+        }
+        __syncthreads();
+        // Step 2: Finish 512-element bitonic sort (size = 64..512); strides >= 32 in SoA SMEM, <= 16 in registers.
+        #pragma unroll
+        for (int size = 64; size <= 512; size <<= 1) {
+            #pragma unroll
+            for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+                const int a = 2 * tid - (tid & (stride - 1));
+                const int b = a + stride;
+                const bool asc = ((a & size) != 0);
+                const uint64_t ka = uint64_t(b0_klo[a]) | (uint64_t(b0_khi[a]) << 32);
+                const uint64_t kb = uint64_t(b0_klo[b]) | (uint64_t(b0_khi[b]) << 32);
+                const int ia = b0_tok[a], ib = b0_tok[b];
+                const bool b_better = key_better(kb, ib, ka, ia);
+                if (asc ? !b_better : b_better) {
+                    const int ba = b0_blk[a], bb = b0_blk[b];
+                    b0_khi[a] = uint32_t(kb >> 32); b0_klo[a] = uint32_t(kb); b0_tok[a] = ib; b0_blk[a] = bb;
+                    b0_khi[b] = uint32_t(ka >> 32); b0_klo[b] = uint32_t(ka); b0_tok[b] = ia; b0_blk[b] = ba;
+                }
+                __syncthreads();
+            }
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int idx = u * 256 + tid;
+                uint64_t kk = uint64_t(b0_klo[idx]) | (uint64_t(b0_khi[idx]) << 32);
+                int tt = b0_tok[idx], bb = b0_blk[idx];
+                const bool desc32 = ((idx & size) == 0);
+                warp_bitonic_merge32_kvb(kk, tt, bb, lane, desc32);
+                b0_khi[idx] = uint32_t(kk >> 32);
+                b0_klo[idx] = uint32_t(kk);
+                b0_tok[idx] = tt;
+                b0_blk[idx] = bb;
+            }
+            __syncthreads();
+        }
+        // Step 3: Exact depth merge over top m = min(B, k) <= 64 blocks using register-held A[0..63] (desc)
+        // + Bitonic Split H[t] = best(A[t], B_asc[t]) -> only 4 barriers per depth instead of 29.
+        if (tid < k) {
+            ak = uint64_t(b0_klo[tid]) | (uint64_t(b0_khi[tid]) << 32);
+            at = b0_tok[tid];
+        }
+        const int m = min(B, k);
+        for (int j = 1; j < k; ++j) {
+            if (tid == k - 1) {
+                s_tk_hi = uint32_t(ak >> 32);
+                s_tk_lo = uint32_t(ak);
+                s_tt = at;
+            }
+            __syncthreads();
+            int beats = 0;
+            uint64_t ck = 0ull; int ct = INT_MAX;
+            if (tid < 64) {
+                const uint64_t tk = uint64_t(s_tk_lo) | (uint64_t(s_tk_hi) << 32);
+                const int tt = s_tt;
+                if (tid < m) {
+                    const int blk = b0_blk[tid];
+                    ck = part_keys[int64_t(blk) * k + j];
+                    ct = part_tokens[int64_t(blk) * k + j];
+                    if (ct != INT_MAX && key_better(ck, ct, tk, tt)) beats = 1;
+                }
+            }
+            if (!__syncthreads_or(beats)) break;
+            // Sort B[0..63] ascending across warps 0 & 1: warp0 asc, warp1 desc -> stride-32 -> warp merge asc.
+            if (tid < 64) {
+                warp_bitonic_sort32_kv(ck, ct, lane, warp == 1);
+                m_khi[tid] = uint32_t(ck >> 32);
+                m_klo[tid] = uint32_t(ck);
+                m_tok[tid] = ct;
+            }
+            __syncthreads();
+            if (tid < 64) {
+                const int o = tid ^ 32;
+                const uint64_t ok = uint64_t(m_klo[o]) | (uint64_t(m_khi[o]) << 32);
+                const int ot = m_tok[o];
+                const bool o_better = key_better(ok, ot, ck, ct);
+                const bool want_better = (tid >= 32);
+                if (want_better ? o_better : !o_better) { ck = ok; ct = ot; }
+                warp_bitonic_merge32_kv(ck, ct, lane, false);
+                // Bitonic Split of [A_desc || B_asc]: H[t] = best(A[t], B[t]) is bitonic of length 64.
+                if (key_better(ck, ct, ak, at)) { ak = ck; at = ct; }
+                h_khi[tid] = uint32_t(ak >> 32);
+                h_klo[tid] = uint32_t(ak);
+                h_tok[tid] = at;
+            }
+            __syncthreads();
+            if (tid < 64) {
+                const int o = tid ^ 32;
+                const uint64_t ok = uint64_t(h_klo[o]) | (uint64_t(h_khi[o]) << 32);
+                const int ot = h_tok[o];
+                const bool o_better = key_better(ok, ot, ak, at);
+                const bool want_better = (tid < 32);
+                if (want_better ? o_better : !o_better) { ak = ok; at = ot; }
+                warp_bitonic_merge32_kv(ak, at, lane, true);
+            }
+        }
+    }
+    if (tid < k) {
+        m_tok[tid] = at;
+        s_val[tid] = (at == INT_MAX) ? -INFINITY : radix_key_to_double(ak);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        if (s_val[0] == -INFINITY || m_tok[0] == INT_MAX) {
+            atomicExch(&out->status, 3);
+            m_tok[0] = ids[0];
+            s_val[0] = 0.0;
+        }
+    }
+    __syncthreads();
+    const double v0 = s_val[0];
+    double e0 = 0.0;
+    if (tid < k) {
+        e0 = exp(s_val[tid] - v0);
+        s_prob[tid] = e0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) sum += s_prob[i];
+        s_sum = sum;
+    }
+    __syncthreads();
+    // Parallelize the 64 FP64 divisions across 64 threads (SM120 has 1:64 FP64 rate!).
+    if (tid < k) {
+        s_prob[tid] = e0 / s_sum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int keep = k;
+        const int min_keep = p.min_keep > 1 ? p.min_keep : 1;
+        if (p.top_p < 1.0f) {
+            double cumulative = 0.0;
+            keep = 0;
+            while (keep < k) {
+                cumulative += s_prob[keep++];
+                if (cumulative >= double(p.top_p) && keep >= min_keep) break;
+            }
+        }
+        if (p.min_p > 0.0f) {
+            while (keep > min_keep && s_prob[keep - 1] < double(p.min_p) * s_prob[0]) --keep;
+        }
+        s_keep = keep;
+    }
+    __syncthreads();
+    const int keep = s_keep;
+    if (tid < keep) {
+        s_prob[tid] = (p.temperature == 1.0f) ? e0 : exp((s_val[tid] - v0) / double(p.temperature));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double sum = 0.0;
+        for (int i = 0; i < keep; ++i) sum += s_prob[i];
+        s_sum = sum;
+    }
+    __syncthreads();
+    int* step_ids = out->ids + step * 64;
+    double* step_probs = out->probs + step * 64;
+    float* step_qprobs = out->qprobs + step * 64;
+    if (tid < keep) {
+        const double pi = s_prob[tid] / s_sum;
+        s_prob[tid] = pi;
+        step_ids[tid] = m_tok[tid];
+        step_probs[tid] = pi;
+        step_qprobs[tid] = float(pi);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        out->counts[step] = keep;
+        const uint64_t ctr = (p.counter + uint64_t(position) + uint64_t(step + 1)) | (1ull << 61);
+        uint32_t c0 = uint32_t(ctr), c1 = uint32_t(ctr >> 32);
+        uint32_t c2 = uint32_t(p.seed), c3 = uint32_t(p.seed >> 32);
+        #pragma unroll
+        for (uint32_t r = 0; r < 10; ++r) {
+            const uint64_t a = uint64_t(0x9E3779B9u) * c0;
+            const uint64_t b = uint64_t(0xBB67AE85u) * c2;
+            const uint32_t n0 = uint32_t(b >> 32) ^ c1 ^ r;
+            const uint32_t n1 = uint32_t(b);
+            const uint32_t n2 = uint32_t(a >> 32) ^ c3;
+            const uint32_t n3 = uint32_t(a);
+            c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        }
+        const float u = float(c0 >> 8) * (1.0f / 16777216.0f);
+        double cum = 0.0;
+        int selected = m_tok[keep - 1];
+        for (int i = 0; i < keep; ++i) {
+            cum += s_prob[i];
+            if (double(u) < cum) { selected = m_tok[i]; break; }
+        }
+        out->chain[step + 1] = selected;
+        if (counts) {
+            ++counts[inverse[selected]];
+            const int remove = history_size + step - p.penalty_last_n;
+            if (remove >= 0) {
+                const int old = remove < history_size ? history[remove] : out->chain[remove - history_size + 1];
+                const int row = (old >= 0 && old < 129280) ? inverse[old] : -1;
+                if (row >= 0) --counts[row];
+            }
+        }
+    }
+}
 std::atomic<bool> draft_chain_lane_enabled{true};
 __global__ void init_kernel(const void* w, int type, const int* ids, const float* pixels,
                             const uint8_t* image, float* h, float* pre, int tokens) {
@@ -317,6 +745,54 @@ __global__ void combine_kernel(const float* parts, const int* ids, const float* 
         float sum = 0;
         for (int k = 0; k < top; ++k) sum += parts[(int64_t(t) * top + order[k]) * 5120 + d];
         out[i] = sum + shared[i];
+    }
+}
+// Fused Decode MoE epilogue: combine_experts + BF16 round + hc_post_bf16 in one vectorized float4 kernel.
+// Eliminates 80 un-graphed launches/step and w.branch global memory R/W; bit-exact with separate kernels.
+__global__ void __launch_bounds__(256) combine_hc_post_bf16_kernel(
+    const float* __restrict__ parts, const int* __restrict__ ids, const float* __restrict__ shared,
+    const float* __restrict__ post, const float* __restrict__ comb, float* __restrict__ h, int top) {
+    const int t = int(blockIdx.x), blk = int(blockIdx.y), tid = int(threadIdx.x);
+    __shared__ int s_ord[8];
+    __shared__ float s_post[4], s_comb[16];
+    if (tid == 0) {
+        for (int k = 0; k < top; ++k) s_ord[k] = k;
+        for (int k = 1; k < top; ++k)
+            for (int j = k; j && ids[t * top + s_ord[j]] < ids[t * top + s_ord[j - 1]]; --j) {
+                const int a = s_ord[j]; s_ord[j] = s_ord[j - 1]; s_ord[j - 1] = a;
+            }
+    }
+    if (tid < 4) s_post[tid] = post[t * 4 + tid];
+    if (tid < 16) s_comb[tid] = comb[t * 16 + tid];
+    __syncthreads();
+    const int d = (blk * 256 + tid) * 4;
+    if (d >= 5120) return;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (int k = 0; k < top; ++k) {
+        const float4 p = *reinterpret_cast<const float4*>(parts + (int64_t(t) * top + s_ord[k]) * 5120 + d);
+        s0 += p.x; s1 += p.y; s2 += p.z; s3 += p.w;
+    }
+    const float4 sh = *reinterpret_cast<const float4*>(shared + int64_t(t) * 5120 + d);
+    const float b0 = __bfloat162float(__float2bfloat16_rn(s0 + sh.x));
+    const float b1 = __bfloat162float(__float2bfloat16_rn(s1 + sh.y));
+    const float b2 = __bfloat162float(__float2bfloat16_rn(s2 + sh.z));
+    const float b3 = __bfloat162float(__float2bfloat16_rn(s3 + sh.w));
+    float* ht = h + int64_t(t) * 20480 + d;
+    float4 c[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) c[j] = *reinterpret_cast<const float4*>(ht + j * 5120);
+#pragma unroll
+    for (int dst = 0; dst < 4; ++dst) {
+        const float p = s_post[dst];
+        float v0 = p * b0, v1 = p * b1, v2 = p * b2, v3 = p * b3;
+#pragma unroll
+        for (int src = 0; src < 4; ++src) {
+            const float w = s_comb[src * 4 + dst];
+            v0 += w * c[src].x; v1 += w * c[src].y; v2 += w * c[src].z; v3 += w * c[src].w;
+        }
+        const float2 r01 = __bfloat1622float2(__floats2bfloat162_rn(v0, v1));
+        const float2 r23 = __bfloat1622float2(__floats2bfloat162_rn(v2, v3));
+        *reinterpret_cast<float4*>(ht + dst * 5120) = make_float4(r01.x, r01.y, r23.x, r23.y);
     }
 }
 __global__ void combine_bf16_kernel(const uint16_t* __restrict__ parts, const int* __restrict__ ids,
@@ -650,6 +1126,27 @@ cudaError_t draft_chain_gpu(const void* w1,int w1_type,const void* w2,int w2_typ
         history,history_size,step,chain,counts,sampling,status,markov,bias,round,part_values,part_tokens,counter);
     return cudaGetLastError();
 }
+cudaError_t draft_chain_sample_gpu(const void* w1,int w1_type,const void* w2,int w2_type,const float* head,const int* ids,
+                                   const int* input_inverse,const int* inverse,int vocab,const int* history,int history_size,
+                                   int64_t position,int step,DraftSampleOut* out,int* counts,const kernels::SamplerParams& sampling,
+                                   float* markov,float* bias,bool round,double* part_values,int* part_tokens,unsigned* counter,
+                                   cudaStream_t stream) {
+    const int blocks = (vocab + 255) / 256;
+    if(!w1||!w2||!head||!ids||!input_inverse||!inverse||!out||!markov||!bias||!part_values||!part_tokens||!counter||
+       vocab<1||vocab>129280||blocks>kDraftSampleBlocks||step<0||step>6||history_size<0||(history_size&&!history)||
+       sampling.greedy||sampling.temperature<=0.0f||
+       (w1_type!=0&&w1_type!=2&&w1_type!=8&&w1_type!=13&&w1_type!=30)||(w2_type!=8&&w2_type!=30)||
+       (reinterpret_cast<uintptr_t>(w2)&15))
+        return cudaErrorInvalidValue;
+    (w2_type==30?draft_chain_sample_stage1_kernel<true>:draft_chain_sample_stage1_kernel<false>)<<<blocks,256,0,stream>>>(
+        w1,w1_type,static_cast<const uint8_t*>(w2),head,ids,input_inverse,vocab,step,out,counts,sampling,
+        markov,bias,round,part_values,part_tokens);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    draft_chain_sample_stage2_kernel<<<1,256,0,stream>>>(
+        part_values,part_tokens,ids,inverse,vocab,history,history_size,position,step,out,counts,sampling);
+    return cudaGetLastError();
+}
 void draft_chain_lane_set_enabled(bool enabled){draft_chain_lane_enabled.store(enabled);}
 cudaError_t mean_residual_gpu(const float* h,float* out,int tokens,cudaStream_t s) {
     mean_kernel<<<grid(int64_t(tokens)*5120),256,0,s>>>(h,out,int64_t(tokens)*5120); return cudaGetLastError();
@@ -662,6 +1159,12 @@ cudaError_t scatter_expert_gpu(const float* x,const int* slots,float* parts,int 
 }
 cudaError_t combine_experts_gpu(const float* parts,const int* ids,const float* shared,float* out,int tokens,int top,cudaStream_t s) {
     combine_kernel<<<grid(int64_t(tokens)*5120),256,0,s>>>(parts,ids,shared,out,top,int64_t(tokens)*5120); return cudaGetLastError();
+}
+cudaError_t combine_hc_post_bf16_gpu(const float* parts,const int* ids,const float* shared,const float* post,
+                                     const float* comb,float* h,int tokens,int top,cudaStream_t s) {
+    if(!parts||!ids||!shared||!post||!comb||!h||tokens<1||top<1||top>6)return cudaErrorInvalidValue;
+    combine_hc_post_bf16_kernel<<<dim3(tokens,5),256,0,s>>>(parts,ids,shared,post,comb,h,top);
+    return cudaGetLastError();
 }
 cudaError_t combine_experts_bf16_gpu(const uint16_t* parts,const int* ids,const float* shared,float* out,int tokens,int top,bool round_bf16,cudaStream_t s) {
     if (tokens < 1 || top < 1 || top > 8) return cudaErrorInvalidValue;

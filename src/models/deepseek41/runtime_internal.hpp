@@ -118,7 +118,7 @@ private:
 void matrix_product(const Matrix& weight,const float* input,float* output,int tokens,cublasHandle_t blas,
                     cudaStream_t stream,uint16_t* bf_input,Arithmetic arithmetic,int rows = 0,
                     int64_t ldx = 0,int64_t ldy = 0,uint64_t weight_offset = 0,bool round_output = true,bool verify_batch = false,
-                    int bf_scratch_cols = 0);
+                    int bf_scratch_cols = 0,bool prepared_bf_input = false);
 struct VisionWork {
     float *patches,*h,*norm,*qkv,*q,*k,*v,*attention,*branch,*gate,*up,*activation,*aligned,*projected,*features,*span;
     explicit VisionWork(core::DeviceArena& arena){WorkspaceLayout layout(&arena);init(layout);}
@@ -141,7 +141,9 @@ struct DraftWork {
     int *ids,*routes;
     int *greedy_ids,*penalty_counts;
     double* chain_values;int* chain_tokens;unsigned* chain_counter;
-    int64_t *slots,*writes;
+    double* sample_part_values;int* sample_part_tokens;DraftSampleOut* sample_out;
+    int64_t *slots,*writes,*dev_pos;
+    int writes_window = 0, writes_draft = 0;
     explicit DraftWork(core::DeviceArena& arena,int vocab=129280){WorkspaceLayout layout(&arena);init(layout,vocab);}
     explicit DraftWork(WorkspaceLayout& layout,int vocab=129280){init(layout,vocab);}
 private:
@@ -248,6 +250,11 @@ struct DraftKvCache {
     std::array<float*,3> values{};
     int64_t position = -1;
     const DraftWeights* weights = nullptr;
+    std::array<core::CapturedGraph,7> forward_graphs{};
+    std::array<bool,7> forward_graph_disabled{};
+    int forward_graph_draft_tokens = 0;
+    const DraftWork* forward_graph_work = nullptr;
+    const Workspace* forward_graph_main_work = nullptr;
     explicit DraftKvCache(core::DeviceArena& arena,bool floating);
 };
 struct DraftContext {
@@ -307,6 +314,8 @@ struct Workspace {
     float* temp_swa_float = nullptr;
     int *ids = nullptr, *group_rows = nullptr, *group_slots = nullptr, *route_ids = nullptr;
     int* route_handoff = nullptr;
+    float *topk_part_vals = nullptr, *topk_vals = nullptr;
+    int *topk_part_ids = nullptr, *topk_part_bad = nullptr, *topk_ids = nullptr, *topk_status = nullptr;
     float *route_weights = nullptr, *group_weights = nullptr;
     int64_t *swa_slots = nullptr, *global_slots = nullptr, *write_slots = nullptr;
     IndexSortBuffers sort, block_sort;
@@ -422,7 +431,7 @@ struct Runtime::Impl {
     ~Impl();
     void matmul(const Matrix& weight,const float* x,float* out,int tokens,Workspace& work,
                 int rows = 0,int64_t ldx = 0,int64_t ldy = 0,uint64_t weight_offset = 0,bool round_output = true,bool prepared_q8_input = false,
-                int x_q8 = 0);
+                int x_q8 = 0,bool prepared_bf_input = false);
     // x_q8 (2-8 column Q8_1 path): 1 = quantize x into kept slot 0 (Workspace::dense_input_q8_x), 2 = reuse slot 0,
     // 3 = reuse slot 1 (Workspace::dense_input_q8_r). A reuse requires the same x and token count as the slot's
     // producer (a 1, or q8_note after a fused producer kernel); the caller guarantees x is unchanged in between.
@@ -433,8 +442,8 @@ struct Runtime::Impl {
         const auto name=model.ple_engram()&&suffix=="engram_wkv"?"engram_kv":suffix;
         return weights->at("blk." + std::to_string(layer) + "." + name + ".weight");
     }
-    void moe(int layer,int tokens,Workspace& work,ExecutionStats& stats,int phase,std::vector<int>* deferred_routes=nullptr,bool routes_ready=false);
-    void shared_moe_prefill(int layer,int tokens,Workspace& work,float* out);
+    void moe(int layer,int tokens,Workspace& work,ExecutionStats& stats,int phase,std::vector<int>* deferred_routes=nullptr,bool routes_ready=false,bool fuse_hc_post=false);
+    void shared_moe_prefill(int layer,int tokens,Workspace& work,float* out,bool prepared_bf_x = false);
     void route_group_prefill(int layer,int tokens,Workspace& work,int32_t* dev_rows,int32_t* dev_slots,float* dev_weights,int32_t* dev_route_ids,std::array<int,385>& offsets);
     void moe_dual_prefill(int layer,int n0,int n1,const void* x0_bf16,const void* x1_bf16,
                           const int32_t* rows0,const int32_t* slots0,const float* weights0,const int32_t* rids0,const std::array<int,385>& offsets0,float* branch0,
@@ -468,6 +477,7 @@ struct Session::Impl {
     bool last_encoder_chunk = false;
     uint16_t* active_h_bf16 = nullptr;
     bool attn_derope_in_qbf = false;
+    bool ffn_bf_x_ready = false;
     std::atomic<bool> cancelled{false};
     EngramHistory history;
     std::vector<int> tokens;
@@ -475,6 +485,11 @@ struct Session::Impl {
     std::vector<float> last_logits;
     bool greedy_capture=false;
     std::vector<int> last_greedy;
+    bool topk_capture=false;
+    bool skip_logits_d2h=false;
+    std::vector<int32_t> last_topk_ids;
+    std::vector<float> last_topk_vals;
+    std::vector<int> last_topk_status;
     // Page-locked staging for verification logits (<=8 rows): DMA instead of a pageable copy.
     struct PinnedFree { void operator()(float* p) const { if (p) cudaFreeHost(p); } };
     std::unique_ptr<float, PinnedFree> pinned_logits;
@@ -504,7 +519,7 @@ struct Session::Impl {
     ~Impl();
     void reset_local(int first,int64_t at);
     void check_cancel();
-    void prefetch_engram(const std::vector<int>& prompt,int64_t start);
+    void prefetch_engram(const std::vector<int>& prompt,int64_t start,bool allow_pair=false);
     void init(const std::vector<int>& ids,int64_t start);
     void start_engram(int count);
     void image_mask(int count,int64_t start);

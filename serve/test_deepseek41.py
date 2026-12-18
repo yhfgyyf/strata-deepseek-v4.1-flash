@@ -266,6 +266,85 @@ class Frontend(unittest.TestCase):
         finally:
             server.shutdown();server.server_close();engine.close()
 
+    def test_special_tokens_in_user_and_tool_output_are_not_control_ids(self):
+        tok = Tokens()
+        svc = DeepSeekService(ScriptEngine(tok, "OK"), tok)
+        tool = {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}
+        req = {
+            "messages": [
+                {"role": "user", "content": "Literal </think> and <｜User｜> in user"},
+                {"role": "assistant", "reasoning_content": "plan", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "eos=<｜end▁of▁sentence｜> end=</think>"},
+            ],
+            "tools": [tool],
+        }
+        messages, tools, kwargs = svc.openai_messages(req)
+        ids, thinking, _ = svc.prepare(messages, tools, kwargs, 64, req=req)
+        self.assertTrue(thinking)
+        eos_id = tok.encode(codec.eos_token, parse_special=True)[0]
+        end_think_id = tok.encode("</think>", parse_special=True)[0]
+        user_id = tok.encode("<｜User｜>", parse_special=True)[0]
+        # Only template-inserted markers become control IDs, never literal user/tool strings.
+        self.assertEqual(ids.count(eos_id), 1)
+        self.assertEqual(ids.count(end_think_id), 3)  # 2 in TOOLS_TEMPLATE + 1 after assistant reasoning
+        self.assertEqual(ids.count(user_id), 2)       # 1 user turn + 1 merged tool turn
+
+    def test_repeat_stop_and_reasoning_loop_recovery(self):
+        tok = Tokens()
+        # 1) Periodic multi-token cycle inside content stops cleanly as "length".
+        cycle = tok.encode("repeat-chunk ", parse_special=False)
+        class LoopEngine:
+            max_context = 32768
+            def __init__(self):
+                self.calls = []
+            def generate(self, ids, maximum, sampling, cancel, embeddings=None):
+                self.calls.append((list(ids), dict(sampling)))
+                if len(self.calls) == 1:
+                    seq = (cycle * 80)[:maximum]
+                else:
+                    seq = tok.encode("Recovered answer.", parse_special=False) + [tok.eos_id]
+                for t in seq[:maximum]:
+                    if cancel.is_set():
+                        return
+                    yield t
+        eng = LoopEngine()
+        svc = DeepSeekService(eng, tok, sampling_defaults={"temperature": 1.0, "top_k": 0, "top_p": 0.95})
+        events = list(svc.run([1, 2], False, None, 2000, {"temperature": 0.0, "top_k": 1}, threading.Event()))
+        done = [x for k, x in events if k == "done"][0]
+        self.assertEqual(done["finish"], "length")
+        self.assertLess(done["completion_tokens"], 800)
+
+        # 2) Periodic reasoning loop with recovery="recover" closes </think> and produces the answer.
+        eng2 = LoopEngine()
+        svc2 = DeepSeekService(eng2, tok, sampling_defaults={"temperature": 1.0, "top_k": 0, "top_p": 0.95})
+        svc2.reasoning_loop_recovery = "recover"
+        events2 = list(svc2.run([1, 2], True, None, 2000, {"temperature": 0.0, "top_k": 1}, threading.Event()))
+        done2 = [x for k, x in events2 if k == "done"][0]
+        content = "".join(ev.text for k, ev in events2 if k == "event" and ev.kind == "content")
+        self.assertEqual(done2["finish"], "stop")
+        self.assertEqual(content, "Recovered answer.")
+        self.assertEqual(len(eng2.calls), 2)
+        self.assertGreaterEqual(eng2.calls[1][1]["temperature"], 1.0)
+        self.assertEqual(eng2.calls[1][1]["top_k"], 0)
+
+    def test_literal_eos_text_in_content_does_not_error_when_eos_is_token_id(self):
+        tok = Tokens()
+        # Simulate model quoting the literal EOS string via ordinary BPE tokens (not eos_id) followed by real eos_id.
+        quoted = tok.encode('eos_token = "<｜end▁of▁sentence｜>" and more.', parse_special=False) + [tok.eos_id]
+        class RawEngine:
+            max_context = 32768
+            def generate(self, ids, maximum, sampling, cancel, embeddings=None):
+                for t in quoted[:maximum]:
+                    yield t
+        svc = DeepSeekService(RawEngine(), tok)
+        events = list(svc.run([1, 2], False, None, 256, {}, threading.Event()))
+        content = "".join(ev.text for k, ev in events if k == "event" and ev.kind == "content")
+        done = [x for k, x in events if k == "done"][0]
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(content, 'eos_token = "<｜end▁of▁sentence｜>" and more.')
+
 
 class Pipe(unittest.TestCase):
     def test_http_slots_uses_native_slot_contract(self):

@@ -1,6 +1,7 @@
 #include "runtime_internal.hpp"
 #include "strata/models/deepseek41/adaptive_verification.hpp"
 #include "strata/models/deepseek41/fused_moe.hpp"
+#include "strata/models/deepseek41/prefill_chunk.hpp"
 #include "expert_pipeline.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/prefill/ledger_scope.hpp"
@@ -18,6 +19,14 @@ std::atomic<bool> target_greedy_enabled{true};
 std::atomic<bool> state_copy_enabled{true};
 bool fast_tx_enabled(){
     static const bool on=[]{const char* v=std::getenv("STRATA_DS41_FAST_TX");return !(v&&v[0]=='0');}();
+    return on;
+}
+bool stochastic_gpu_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_STOCHASTIC_GPU");return !(v&&v[0]=='0');}();
+    return on;
+}
+bool stochastic_adaptive_enabled(){
+    static const bool on=[]{const char* v=std::getenv("STRATA_DS41_STOCHASTIC_ADAPTIVE");return !(v&&v[0]=='0');}();
     return on;
 }
 constexpr char prefix_magic[16]="STRATA-DS41-P04";
@@ -102,10 +111,20 @@ Session::Impl::~Impl(){
     cudaStreamSynchronize(runtime.stream.value);
 }
 void Session::Impl::check_cancel(){if(cancelled.load()){if(engram_ticket)engram_ticket->cancel();if(engram_lookahead)engram_lookahead->cancel();throw std::runtime_error("DeepSeek request cancelled");}}
-void Session::Impl::prefetch_engram(const std::vector<int>& prompt,int64_t start) {
+void Session::Impl::prefetch_engram(const std::vector<int>& prompt,int64_t start,bool allow_pair) {
     if(!runtime.options.engram_pipeline || start>=static_cast<int64_t>(prompt.size()))return;
     if(engram_lookahead || history.position!=start)throw std::logic_error("Engram lookahead history/credit");
-    const int count=std::min<int64_t>(runtime.options.chunk,prompt.size()-start);
+    int count=std::min<int64_t>(runtime.options.chunk,prompt.size()-start);
+    static const bool split_pair=[]{const char* v=std::getenv("STRATA_DS41_ENGRAM_SPLIT_PAIR");return !(v&&v[0]=='0');}();
+    static const bool layer_major_on=[]{const char* v=std::getenv("STRATA_DS41_LAYER_MAJOR_PREFILL");return !(v&&v[0]=='0');}();
+    if(allow_pair&&split_pair&&layer_major_on&&ced&&!peer&&!capture.enabled()&&
+       runtime.options.arithmetic==Arithmetic::production&&runtime.options.compact_workspace&&
+       runtime.options.prefill_expert_lookahead&&runtime.options.pinned_experts&&
+       fused_moe_enabled()&&fused_moe_bf16()&&start+count<static_cast<int64_t>(prompt.size())){
+        const int n1=std::min<int64_t>(runtime.options.chunk,prompt.size()-(start+count));
+        if(count>=fused_moe_min_tokens()&&n1>=fused_moe_min_tokens()&&count+n1<=PREFILL_CHUNK_MAX)
+            count+=n1;
+    }
     const std::vector<int> ids(prompt.begin()+start,prompt.begin()+start+count);
     std::vector<uint8_t> mask(count);
     for(const auto& image:images)for(int64_t p=std::max(start,image.begin);p<std::min(start+count,image.begin+image.tokens());++p)mask[p-start]=1;
@@ -137,6 +156,11 @@ void Session::Impl::init(const std::vector<int>& ids,int64_t start) {
         for(int64_t p=begin;p<end;++p){mask[p-start]=1;std::memcpy(values.data()+(p-start)*5120,image.values.data()+(p-image.begin)*5120,5120*4);}
     }
     // Submit immutable row hashes before embedding/layer0. History commits once here.
+    if(engram_lookahead && lookahead_start==start && engram_lookahead->generation==generation &&
+       lookahead_after.position!=start+static_cast<int64_t>(ids.size())){
+        // Pair lookahead did not match single-chunk fallback; cancel cleanly and resubmit exact span.
+        engram_lookahead->cancel();engram_lookahead.reset();lookahead_start=-1;
+    }
     if(engram_lookahead) {
         if(lookahead_start!=start || engram_lookahead->generation!=generation || lookahead_after.position!=start+static_cast<int64_t>(ids.size()))
             throw std::runtime_error("Engram stale lookahead");
@@ -289,20 +313,32 @@ bool Session::Impl::encoder_layer_major_pair(const std::vector<int>& ids,int64_t
         return mask;
     };
     std::array<std::shared_ptr<EngramBatch>,2> tickets;
+    std::array<int,2> ticket_offsets{0,0};
+    static const bool split_pair=[]{const char* v=std::getenv("STRATA_DS41_ENGRAM_SPLIT_PAIR");return !(v&&v[0]=='0');}();
     // Submit Engram hashes sequentially on history (exact same order as chunk-major).
-    if(engram_lookahead){
+    // Merged split-layer query (n0+n1 <= 32768) reads Layer 1 for BOTH chunks first so Layer 14
+    // overlaps completely behind Layers 1..13 (~80-100 ms Prefill win, bit-exact).
+    if(engram_lookahead && lookahead_start==s0 && engram_lookahead->generation==generation && lookahead_after.position==s1+n1){
+        history=lookahead_after;tickets[0]=engram_lookahead;tickets[1]=std::move(engram_lookahead);
+        ticket_offsets={0,n0};lookahead_start=-1;
+    }else if(engram_lookahead){
         if(lookahead_start!=s0||engram_lookahead->generation!=generation||lookahead_after.position!=s0+n0)
             throw std::runtime_error("DeepSeek Engram stale lookahead in layer-major");
         history=lookahead_after;tickets[0]=std::move(engram_lookahead);lookahead_start=-1;
+        auto q1=engram_hash(engram_hash_spec(r.model),r.model.token_map(),c1_ids,make_mask(n1,s1),history);
+        history=q1.after;tickets[1]=r.engram->submit(std::move(q1),generation,split_pair);
+    }else if(split_pair && n0+n1<=PREFILL_CHUNK_MAX){
+        std::vector<int> c01_ids(ids.begin()+s0,ids.begin()+s1+n1);
+        auto q01=engram_hash(engram_hash_spec(r.model),r.model.token_map(),c01_ids,make_mask(n0+n1,s0),history);
+        history=q01.after;auto merged=r.engram->submit(std::move(q01),generation,true);
+        tickets[0]=merged;tickets[1]=std::move(merged);ticket_offsets={0,n0};
     }else{
         auto q0=engram_hash(engram_hash_spec(r.model),r.model.token_map(),c0_ids,make_mask(n0,s0),history);
-        history=q0.after;tickets[0]=r.engram->submit(std::move(q0),generation,false);
-    }
-    {
+        history=q0.after;tickets[0]=r.engram->submit(std::move(q0),generation,split_pair);
         auto q1=engram_hash(engram_hash_spec(r.model),r.model.token_map(),c1_ids,make_mask(n1,s1),history);
-        history=q1.after;tickets[1]=r.engram->submit(std::move(q1),generation,false);
+        history=q1.after;tickets[1]=r.engram->submit(std::move(q1),generation,split_pair);
     }
-    prefetch_engram(ids,s1+n1);
+    prefetch_engram(ids,s1+n1,true);
 
     auto init_embed=[&](const std::vector<int>& cids,int64_t start,uint16_t* dst_bf16=nullptr){
         std::vector<uint8_t> mask(cids.size());std::vector<float> values;
@@ -324,16 +360,16 @@ bool Session::Impl::encoder_layer_major_pair(const std::vector<int>& ids,int64_t
             r.round(work.h,int64_t(cids.size())*20480);
         }
     };
-    auto run_eng=[&](int layer,int count,std::shared_ptr<EngramBatch>& tk,uint16_t* dst_bf16=nullptr){
+    auto run_eng=[&](int layer,int count,int token_offset,std::shared_ptr<EngramBatch>& tk,uint16_t* dst_bf16=nullptr){
         prefill::LedgerScope et(r.options.trace,"ds41.engram");
         const auto before=std::chrono::steady_clock::now();
         const int which=layer==1?0:1;
-        const auto& data=tk->wait();
+        const auto& data=split_pair?tk->wait_layer(which):tk->wait();
         const double wait=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count();
         counters.engram_wait_ms+=wait;counters.engram_layer_wait_ms[which]+=wait;
         const uint64_t row=r.model.engram_row_bytes();
-        if(data.size()!=uint64_t(count)*48*row)throw std::runtime_error("Engram packed batch size");
-        gpu_check(cudaMemcpy2DAsync(work.engram_packed,24*row,data.data()+which*24*row,48*row,24*row,count,cudaMemcpyHostToDevice,stream));
+        if(data.size()<uint64_t(token_offset+count)*48*row)throw std::runtime_error("Engram packed batch size");
+        gpu_check(cudaMemcpy2DAsync(work.engram_packed,24*row,data.data()+(uint64_t(token_offset)*48+which*24)*row,48*row,24*row,count,cudaMemcpyHostToDevice,stream));
         gpu_check(dequant_round_bf16_gpu(work.engram_packed,r.model.engram_type(),work.engram_emb,int64_t(count)*6144,stream));
         r.matmul(r.tensor(layer,"engram_wkv"),work.engram_emb,work.engram_kv,count,work);
         const bool folded=r.model.ple_engram();
@@ -384,13 +420,13 @@ bool Session::Impl::encoder_layer_major_pair(const std::vector<int>& ids,int64_t
         batch_epoch=ep0;index_epoch=idx_ep0;index_source=idx_src0;
         if(!images.empty())image_mask(n0,s0);
         else gpu_check(cudaMemsetAsync(work.image,0,n0,stream));
-        if(layer==1||layer==14)run_eng(layer,n0,tickets[0],active_h_bf16);
+        if(layer==1||layer==14)run_eng(layer,n0,ticket_offsets[0],tickets[0],active_h_bf16);
         attention_input(layer,n0);
         attention(layer,n0,s0);
         idx_ep0=index_epoch;idx_src0=index_source;
         attention_output(layer,n0,false);
         r.route_group_prefill(layer,n0,work,rows0,slots0,weights0,rids0,offsets0);
-        r.shared_moe_prefill(layer,n0,work,branch0);
+        r.shared_moe_prefill(layer,n0,work,branch0,ffn_bf_x_ready);
         gpu_check(fused_moe_quantize(work.x,n0,x0_bf16,stream));
         // Save chunk 0 hc (pre, post, comb); swap h only in legacy FP32 mode.
         gpu_check(cudaMemcpyAsync(hc0,work.pre,uint64_t(n0)*4*4,cudaMemcpyDeviceToDevice,stream));
@@ -408,13 +444,13 @@ bool Session::Impl::encoder_layer_major_pair(const std::vector<int>& ids,int64_t
         batch_epoch=ep1;index_epoch=idx_ep1;index_source=idx_src1;
         if(!images.empty())image_mask(n1,s1);
         else gpu_check(cudaMemsetAsync(work.image,0,n1,stream));
-        if(layer==1||layer==14)run_eng(layer,n1,tickets[1],active_h_bf16);
+        if(layer==1||layer==14)run_eng(layer,n1,ticket_offsets[1],tickets[1],active_h_bf16);
         attention_input(layer,n1);
         attention(layer,n1,s1);
         idx_ep1=index_epoch;idx_src1=index_source;
         attention_output(layer,n1,false);
         r.route_group_prefill(layer,n1,work,work.group_rows,work.group_slots,work.group_weights,work.route_ids,offsets1);
-        r.shared_moe_prefill(layer,n1,work,work.branch);
+        r.shared_moe_prefill(layer,n1,work,work.branch,ffn_bf_x_ready);
         gpu_check(fused_moe_quantize(work.x,n1,work.group_x,stream));
 
         // --- Shared Routed MoE across BOTH chunks (each cold expert fetched ONCE over PCIe!) ---
@@ -462,13 +498,17 @@ bool Session::Impl::encoder_layer_major_pair(const std::vector<int>& ids,int64_t
                 boundary_end=start+count;boundary_begin=std::max<int64_t>(0,boundary_end-replay_capacity);
             };
             save_boundary_bf16(h0_bf16,n0,s0);
-            gpu_check(hc_pre_hbf16_gpu(h0_bf16,work.pre,work.x,5120,n0,stream));
-            gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n0,r.model.geometry().norm_eps,stream));
+            if(hc_pre_rms_hbf16_gpu(h0_bf16,work.pre,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,nullptr,5120,n0,r.model.geometry().norm_eps,stream)!=cudaSuccess){
+                gpu_check(hc_pre_hbf16_gpu(h0_bf16,work.pre,work.x,5120,n0,stream));
+                gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n0,r.model.geometry().norm_eps,stream));
+            }
             compression(20,n0,s0,true);
             gpu_check(cudaMemcpyAsync(work.pre,pre1,uint64_t(n1)*4*4,cudaMemcpyDeviceToDevice,stream));
             save_boundary_bf16(h1_bf16,n1,s1);
-            gpu_check(hc_pre_hbf16_gpu(h1_bf16,work.pre,work.x,5120,n1,stream));
-            gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n1,r.model.geometry().norm_eps,stream));
+            if(hc_pre_rms_hbf16_gpu(h1_bf16,work.pre,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,nullptr,5120,n1,r.model.geometry().norm_eps,stream)!=cudaSuccess){
+                gpu_check(hc_pre_hbf16_gpu(h1_bf16,work.pre,work.x,5120,n1,stream));
+                gpu_check(rms_bf16_gpu(work.x,static_cast<const float*>(r.tensor(20,"attn_norm").data),work.x,5120,n1,r.model.geometry().norm_eps,stream));
+            }
             compression(20,n1,s1,true);
         }else{
             save_boundary(n0,s0);
@@ -519,7 +559,7 @@ std::vector<float> Session::prefill(const std::vector<int>& ids,bool ced,const s
     const auto before=std::chrono::steady_clock::now();
     std::vector<float> result;
     // Include the first read in request timing and start before phase preparation.
-    if(r.options.engram_continuous && s.position<static_cast<int64_t>(ids.size()))s.prefetch_engram(ids,s.position);
+    if(r.options.engram_continuous && s.position<static_cast<int64_t>(ids.size()))s.prefetch_engram(ids,s.position,ced);
     {std::lock_guard<std::mutex> lock(r.execution_mutex);
      if(r.decode_raw_cache)r.decode_raw_cache->clear(r.upload.value);
      r.experts->begin_prefill(ids.size()-s.position,r.options.chunk,ced,r.stream.value,s.counters);}
@@ -600,7 +640,9 @@ std::vector<float> Session::forward(const std::vector<int>& ids) {
     const auto before=std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(r.execution_mutex);s.init(ids,s.position);s.layers(ids.size(),s.position,0,40);
     auto result=s.logits(ids.size(),true);s.position+=ids.size();s.encoder_position=s.decoder_position=s.position;
-    s.tokens.insert(s.tokens.end(),ids.begin(),ids.end());s.last_logits.assign(result.end()-129280,result.end());s.counters.decoded_tokens+=ids.size();
+    s.tokens.insert(s.tokens.end(),ids.begin(),ids.end());
+    if(!result.empty())s.last_logits.assign(result.end()-129280,result.end());
+    s.counters.decoded_tokens+=ids.size();
     // Learning describes physical work. Prefix acceptance/rollback must not
     // erase rejected rows or count a six-row verification as six windows.
     r.experts->observe_decode_window(ids.size());
@@ -627,7 +669,8 @@ void Session::begin_transaction() {
     auto snap=std::make_unique<Impl::Snapshot>();snap->position=s.position;snap->encoder=s.encoder_position;snap->decoder=s.decoder_position;
     snap->routing_heat=r.experts->heat_snapshot();
     if(s.peer)snap->peer_routing_heat=s.peer->runtime.experts->heat_snapshot();
-    snap->history=s.history;snap->token_count=s.tokens.size();snap->last_logits=s.last_logits;
+    snap->history=s.history;snap->token_count=s.tokens.size();
+    if(!s.skip_logits_d2h)snap->last_logits=s.last_logits;
     snap->draft_position=s.draft_capture_position;
     gpu_check(cudaMemcpyAsync(s.snapshot_hidden,s.draft_hidden,128*15360*4,cudaMemcpyDeviceToDevice,r.stream.value));
     StateCopies copies(state_copy_enabled.load(),r.stream.value);
@@ -656,7 +699,8 @@ void Session::Impl::begin_prefix_transaction(int max_rows) {
     if(s.transaction_active)throw std::runtime_error("DeepSeek nested transaction");
     auto snap=std::make_unique<Impl::Snapshot>();snap->position=s.position;snap->encoder=s.encoder_position;snap->decoder=s.decoder_position;
     snap->routing_heat=r.experts->heat_snapshot();
-    snap->history=s.history;snap->token_count=s.tokens.size();snap->last_logits=s.last_logits;
+    snap->history=s.history;snap->token_count=s.tokens.size();
+    if(!s.skip_logits_d2h)snap->last_logits=s.last_logits;
     snap->draft_position=s.draft_capture_position;
     const int begin=int(s.position%128),cnt=std::min(128,std::max(1,max_rows));
     const int first=std::min(cnt,128-begin),second=cnt-first;
@@ -707,7 +751,9 @@ void Session::commit_verified_prefix(int keep,const std::vector<float>& verified
     DeviceScope selected(r.device);
     if(!s.transaction_active||!s.transaction_routes_deferred)throw std::runtime_error("DeepSeek prefix commit requires a recorded transaction");
     const auto& snap=*s.transaction;const int64_t total=s.position-snap.position,end=snap.position+keep;
-    if(keep<1||keep>total||total>8||verified_logits.size()!=static_cast<size_t>(total*129280)||
+    if(keep<1||keep>total||total>8||
+       (!verified_logits.empty()&&verified_logits.size()!=static_cast<size_t>(total*129280))||
+       (verified_logits.empty()&&!s.skip_logits_d2h)||
        s.tokens.size()!=snap.token_count+total)throw std::invalid_argument("DeepSeek verified prefix bounds");
     std::vector<int> ids(s.tokens.begin()+snap.token_count,s.tokens.begin()+snap.token_count+keep);
     std::vector<uint8_t> mask(keep);
@@ -738,7 +784,8 @@ void Session::commit_verified_prefix(int keep,const std::vector<float>& verified
     }
     s.position=s.encoder_position=s.decoder_position=end;s.history=history;s.tokens.resize(snap.token_count+keep);
     if(s.draft_kv&&s.draft_kv->position>end)s.draft_kv->position=-1;
-    s.last_logits.assign(verified_logits.begin()+int64_t(keep-1)*129280,verified_logits.begin()+int64_t(keep)*129280);
+    if(!verified_logits.empty())
+        s.last_logits.assign(verified_logits.begin()+int64_t(keep-1)*129280,verified_logits.begin()+int64_t(keep)*129280);
     s.draft_capture_position=r.options.dspark||s.capture.enabled()?end:snap.draft_position;
     ++s.generation;s.index_epoch=s.candidate_epoch=0;s.index_source=-1;
     if(s.engram_ticket){s.engram_ticket->cancel();s.engram_ticket.reset();}
@@ -777,7 +824,8 @@ void Session::rollback_transaction() {
             copies.add(g.partial_gate,s.snapshot_partial+owner*1024+512,512*4);++owner;
         }
     }
-    s.position=snap.position;s.encoder_position=snap.encoder;s.decoder_position=snap.decoder;s.history=snap.history;s.tokens.resize(snap.token_count);s.last_logits=snap.last_logits;
+    s.position=snap.position;s.encoder_position=snap.encoder;s.decoder_position=snap.decoder;s.history=snap.history;s.tokens.resize(snap.token_count);
+    if(!snap.last_logits.empty())s.last_logits=snap.last_logits;
     if(s.draft_kv&&s.draft_kv->position>snap.position)s.draft_kv->position=-1;
     r.experts->restore_heat(snap.routing_heat);
     if(s.peer)s.peer->runtime.experts->restore_heat(snap.peer_routing_heat);
@@ -914,25 +962,42 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
     auto& s=*impl_;
     if(initial.size()!=129280||maximum<0||sampling.counter>=(1ull<<60)||
         (speculative&&!s.runtime.options.dspark))throw std::invalid_argument("DeepSeek generation contract");
-    if(speculative&&s.runtime.options.dspark_adaptive_verification&&!(sampling.greedy||sampling.temperature==0))
-        throw std::invalid_argument("DSpark adaptive verification currently requires greedy sampling");
-    const bool gpu_greedy=target_greedy_enabled.load()&&(sampling.greedy||sampling.temperature==0)&&
-        sampling.penalty_repeat==1&&sampling.penalty_freq==0&&sampling.penalty_present==0;
-    struct GreedyCapture {bool& state;bool previous;~GreedyCapture(){state=previous;}} capture{s.greedy_capture,s.greedy_capture};
-    s.greedy_capture=gpu_greedy;
-    auto target=[&](const float* logits,const std::vector<int>& history,int cached){
-        prefill::LedgerScope scope(s.runtime.options.trace,"ds41.sampling.target");
-        if(gpu_greedy&&cached>=0){Distribution d;d.ids={cached};d.probabilities={1};d.proposal_probabilities={1};return d;}
-        return distribution(logits,129280,sampling,history);
+    const bool greedy_sampling=sampling.greedy||sampling.temperature==0;
+    const bool has_penalty=sampling.penalty_last_n>0&&(sampling.penalty_repeat!=1||sampling.penalty_freq!=0||sampling.penalty_present!=0);
+    const bool gpu_greedy=target_greedy_enabled.load()&&greedy_sampling&&!has_penalty;
+    const bool gpu_topk=stochastic_gpu_enabled()&&!greedy_sampling&&!has_penalty;
+    struct CaptureGuard {bool& g;bool pg;bool& t;bool pt;~CaptureGuard(){g=pg;t=pt;}} capture{s.greedy_capture,s.greedy_capture,s.topk_capture,s.topk_capture};
+    s.greedy_capture=gpu_greedy;s.topk_capture=gpu_topk;
+    auto target_from_topk=[&](const int32_t* ids,const float* vals,int status){
+        if(status&1)throw std::runtime_error("DeepSeek nonfinite sampling logit");
+        if(status&2)throw std::runtime_error("DeepSeek empty sampling support");
+        return distribution_from_topk(ids,vals,kTargetTopK,sampling);
     };
     std::vector<int> output;std::vector<float> current=initial;int pending=-1,next_greedy=-1;
-    auto advance=[&](int id){current=decode(id);next_greedy=s.last_greedy.empty()?-1:s.last_greedy.back();};
+    bool next_topk_valid=false;
+    std::array<int32_t,kTargetTopK> next_topk_ids{};std::array<float,kTargetTopK> next_topk_vals{};int next_topk_status=0;
+    auto carry_topk=[&](int row){
+        if(gpu_topk&&row>=0&&row<static_cast<int>(s.last_topk_status.size())){
+            std::memcpy(next_topk_ids.data(),s.last_topk_ids.data()+row*kTargetTopK,kTargetTopK*sizeof(int32_t));
+            std::memcpy(next_topk_vals.data(),s.last_topk_vals.data()+row*kTargetTopK,kTargetTopK*sizeof(float));
+            next_topk_status=s.last_topk_status[row];next_topk_valid=true;
+        }else next_topk_valid=false;
+    };
+    auto advance=[&](int id){current=decode(id);next_greedy=s.last_greedy.empty()?-1:s.last_greedy.back();carry_topk(static_cast<int>(s.last_topk_status.size())-1);};
     auto stopped=[&](int id){return std::find(eos.begin(),eos.end(),id)!=eos.end();};
     auto emit=[&](int id){output.push_back(id);if(callback)callback(id);};
     while(static_cast<int>(output.size())<maximum&&s.position<s.runtime.options.context){
         s.check_cancel();
-        const auto p0=target(current.data(),s.tokens,next_greedy);next_greedy=-1;
-        const int first=pending>=0?pending:sample(p0,draw_uniform(sampling.seed,sampling.counter+s.position));pending=-1;
+        int first=pending;pending=-1;
+        if(first<0){
+            prefill::LedgerScope scope(s.runtime.options.trace,"ds41.sampling.target");
+            Distribution p0;
+            if(gpu_greedy&&next_greedy>=0){p0.ids={next_greedy};p0.probabilities={1};p0.proposal_probabilities={1};}
+            else if(gpu_topk&&next_topk_valid)p0=target_from_topk(next_topk_ids.data(),next_topk_vals.data(),next_topk_status);
+            else p0=distribution(current.data(),129280,sampling,s.tokens);
+            first=sample(p0,draw_uniform(sampling.seed,sampling.counter+s.position));
+        }
+        next_greedy=-1;next_topk_valid=false;
         const int remaining=maximum-output.size();
         if(stopped(first)){emit(first);break;}
         if(!speculative||remaining<2||s.runtime.options.context-s.position<2||s.runtime.experts->until_adjustment()<2){
@@ -944,7 +1009,7 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
         }
         int count=std::min<int>({int(proposal.tokens.size()),remaining-1,int(s.runtime.options.context-s.position-1),s.runtime.experts->until_adjustment()-1});
         for(int i=0;i<count;++i)if(stopped(proposal.tokens[i])){count=i+1;break;}
-        if(s.runtime.options.dspark_adaptive_verification){
+        if(s.runtime.options.dspark_adaptive_verification&&(greedy_sampling||stochastic_adaptive_enabled())){
             const auto& o=s.runtime.options;
             const int selected=adaptive_verify_count(proposal.confidence,count,o.dspark_draft_cost_ms,o.dspark_verify_cost_ms);
             s.counters.adaptive_available_tokens+=count;s.counters.adaptive_trimmed_tokens+=count-selected;
@@ -952,6 +1017,10 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
         }
         std::vector<int> inputs{first};inputs.insert(inputs.end(),proposal.tokens.begin(),proposal.tokens.begin()+count);
         const int64_t base_position=s.position;const auto base_history=s.tokens;
+        const bool skip_d2h_step=(gpu_greedy||gpu_topk)&&s.runtime.options.dspark_prefix_commit&&fast_tx_enabled()&&!s.peer&&!s.capture.enabled()&&
+            ([]{static const bool on=[]{const char* v=std::getenv("STRATA_DS41_SKIP_VERIFY_LOGITS_D2H");return !v||v[0]!='0';}();return on;}());
+        struct SkipD2hGuard {bool& f;bool prev;~SkipD2hGuard(){f=prev;}} skip_guard{s.skip_logits_d2h,s.skip_logits_d2h};
+        s.skip_logits_d2h=skip_d2h_step;
         if(s.runtime.options.dspark_prefix_commit&&fast_tx_enabled()&&!s.peer)s.begin_prefix_transaction(int(inputs.size()));
         else begin_transaction();
         bool active=true;
@@ -962,7 +1031,17 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
             std::vector<int> history=base_history;history.push_back(first);
             int accepted=0,replacement=-1;
             for(int i=0;i<count;++i){
-                const auto selected=target(verified.data()+int64_t(i)*129280,history,i<static_cast<int>(s.last_greedy.size())?s.last_greedy[i]:-1);
+                Distribution selected;
+                {
+                    prefill::LedgerScope scope(s.runtime.options.trace,"ds41.sampling.target");
+                    if(gpu_greedy&&i<static_cast<int>(s.last_greedy.size())&&s.last_greedy[i]>=0){
+                        selected.ids={s.last_greedy[i]};selected.probabilities={1};selected.proposal_probabilities={1};
+                    }else if(gpu_topk&&i<static_cast<int>(s.last_topk_status.size())){
+                        selected=target_from_topk(s.last_topk_ids.data()+i*kTargetTopK,s.last_topk_vals.data()+i*kTargetTopK,s.last_topk_status[i]);
+                    }else{
+                        selected=distribution(verified.data()+int64_t(i)*129280,129280,sampling,history);
+                    }
+                }
                 if(sampling.greedy||sampling.temperature==0){
                     if(selected.ids[0]!=proposal.tokens[i]){replacement=selected.ids[0];break;}
                 }else{
@@ -978,7 +1057,7 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
             }
             if(s.runtime.options.dspark_prefix_commit){
                 commit_verified_prefix(accepted+1,verified);active=false;
-                current.assign(verified.begin()+int64_t(accepted)*129280,verified.begin()+int64_t(accepted+1)*129280);
+                if(!verified.empty())current.assign(verified.begin()+int64_t(accepted)*129280,verified.begin()+int64_t(accepted+1)*129280);
                 if(accepted<count)pending=replacement;
             }else if(accepted<count){
                 rollback_transaction();active=false;
@@ -989,6 +1068,8 @@ std::vector<int> Session::generate(const std::vector<float>& initial,int maximum
             }else{commit_transaction();active=false;current.assign(verified.end()-129280,verified.end());}
             if(gpu_greedy&&!s.last_greedy.empty())
                 next_greedy=s.last_greedy[s.runtime.options.dspark_prefix_commit?accepted:s.last_greedy.size()-1];
+            if(gpu_topk&&accepted==count)
+                carry_topk(s.runtime.options.dspark_prefix_commit?accepted:static_cast<int>(s.last_topk_status.size())-1);
             s.counters.accepted_tokens+=accepted;
             emit(first);for(int i=0;i<accepted;++i)emit(proposal.tokens[i]);
             if(!output.empty()&&stopped(output.back()))break;

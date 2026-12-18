@@ -4,13 +4,67 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import random
 import time
 
 from serve import deepseek41_encoding as codec
 from serve.deepseek41_images import expand_images, preprocess
 from serve.frontend import Event, ToolCall, _object_list, _parts_of, _tool_list, _text_of, tool_choice_of
 from serve.responses import ResponsesError
-from serve.server import Detokenizer, EngineStarting, Service, StopMatcher, Vision, request_timings, stop_strings
+from serve.server import (Detokenizer, EngineStarting, LOOP_CHECK_EVERY, LOOP_COVERAGE,
+                          REPEAT_STOP_TOKENS, Service, StopMatcher, Vision, reasoning_repeat_coverage,
+                          request_timings, stop_strings)
+
+_RNG = random.SystemRandom()
+DEEPSEEK_REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>"
+
+
+def _encode_deepseek_prompt(tokenizer, prompt):
+    """Tokenize a DeepSeek _Prompt using its exact control-token spans.
+
+    Template markers retain their control token IDs; identical strings inside
+    user messages or tool outputs are tokenized as ordinary text.
+    """
+    spans = getattr(prompt, "special_spans", None)
+    if spans is None:
+        return tokenizer.encode(prompt, parse_special=True)
+    encode_plain = getattr(tokenizer, "_encode_plain", None)
+    special_tokens = getattr(tokenizer, "special_tokens", None)
+    out = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            piece = prompt[cursor:start]
+            out.extend(encode_plain(piece) if encode_plain is not None else tokenizer.encode(piece, parse_special=False))
+        token = prompt[start:end]
+        tid = special_tokens.get(token) if special_tokens is not None else None
+        if tid is not None:
+            out.append(tid)
+        else:
+            out.extend(tokenizer.encode(token, parse_special=True))
+        cursor = end
+    if cursor < len(prompt):
+        piece = prompt[cursor:]
+        out.extend(encode_plain(piece) if encode_plain is not None else tokenizer.encode(piece, parse_special=False))
+    return out
+
+
+def _periodic_token_loop(raw_ids, max_period=256, min_repeats=6, min_tokens=512):
+    """Return period >= 2 if the tail repeats an exact token cycle >= min_repeats times covering >= min_tokens."""
+    length = len(raw_ids)
+    if length < min_tokens:
+        return 0
+    limit = min(max_period, length // min_repeats)
+    last = raw_ids[-1]
+    for period in range(2, limit + 1):
+        if raw_ids[-1 - period] != last:
+            continue
+        span = max(min_tokens, period * min_repeats)
+        if length < span:
+            continue
+        if raw_ids[-span:-period] == raw_ids[-span + period:]:
+            return period
+    return 0
 
 
 def effort_kwargs(req, shared=None):
@@ -65,8 +119,9 @@ class DeepSeekOutputParser:
     CALL = "<｜DSML｜ calls>"
     END_CALL = "</｜DSML｜ calls>"
 
-    def __init__(self, thinking=True):
+    def __init__(self, thinking=True, stop_on_eos_text=True):
         self.state = "reasoning" if thinking else "content"
+        self.stop_on_eos_text = stop_on_eos_text
         self.buf = ""
 
     def feed(self, text):
@@ -100,7 +155,7 @@ class DeepSeekOutputParser:
                 self.buf = self.buf[len(block):]
                 self.state = "content"
                 continue
-            stops = ["</think>"] if self.state == "reasoning" else [self.CALL, codec.eos_token]
+            stops = ["</think>"] if self.state == "reasoning" else ([self.CALL, codec.eos_token] if self.stop_on_eos_text else [self.CALL])
             found = [(self.buf.find(stop), stop) for stop in stops if stop in self.buf]
             if found:
                 index, stop = min(found)
@@ -142,7 +197,7 @@ class DeepSeekService(Service):
         super().__init__(engine, tokenizer, DeepSeekTemplate(), model_name, **kwargs)
         self.stop_ids = {tokenizer.eos_id}
         self.vision = engine if vision else None
-        self.repeat_stop_tokens = 0
+        self.repeat_stop_tokens = REPEAT_STOP_TOKENS
 
     def openai_messages(self, req):
         messages = []
@@ -176,7 +231,7 @@ class DeepSeekService(Service):
         raise ValueError("DeepSeek forced tool_choice is not implemented; use auto or none")
 
     def encode_prompt(self, messages, tools, kwargs):
-        return self.tok.encode(self.template.render(messages, tools, **kwargs), parse_special=True)
+        return _encode_deepseek_prompt(self.tok, self.template.render(messages, tools, **kwargs))
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None):
         self.drop_embeddings()
@@ -197,7 +252,7 @@ class DeepSeekService(Service):
             else:
                 data = Vision.load(source)
             patches.append(preprocess(data))
-        ids, spans = expand_images(self.tok.encode(prompt, parse_special=True), patches)
+        ids, spans = expand_images(_encode_deepseek_prompt(self.tok, prompt), patches)
         ctx = self.reported_ctx()
         if ctx < 1:
             raise EngineStarting("DeepSeek is not ready")
@@ -223,7 +278,9 @@ class DeepSeekService(Service):
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None):
         sampling = {**self.sampling_defaults, **self.shared, **{k: v for k, v in (sampling or {}).items() if v is not None}}
-        parser, detok = DeepSeekOutputParser(thinking), Detokenizer(self.tok)
+        if sampling.get("seed") is None and float(sampling.get("temperature", 1.0)) > 0:
+            sampling["seed"] = _RNG.randrange(1, 1 << 63)
+        parser, detok = DeepSeekOutputParser(thinking, stop_on_eos_text=False), Detokenizer(self.tok)
         stops = StopMatcher(stop_strings(sampling))
         images, self.embeddings.path = getattr(self.embeddings, "path", None), None
         state = {"busy": True, "phase": "reading the prompt", "prompt_tokens": len(ids), "generated": 0,
@@ -231,6 +288,11 @@ class DeepSeekService(Service):
         waiting = time.perf_counter()
         trace = getattr(self.request_trace, "record", None)
         n, reasoning_n, finish = 0, 0, "length"
+        raw_ids, reasoning_text = [], ""
+        run_tok, run_len = None, 0
+        recovery_count, next_loop_check, next_cycle_check = 0, LOOP_CHECK_EVERY, 512
+        repeated, looped_period, looped_reasoning, repeat_coverage = False, 0, False, 0.0
+        prompt = list(ids)
         with self.status_lock:
             self.status["queued"] += 1
         try:
@@ -242,31 +304,111 @@ class DeepSeekService(Service):
                 if trace is not None:
                     trace["queue_s"] += time.perf_counter() - waiting
                     trace["state"] = "generating"
-                gen = self.engine.generate(ids, max_new, sampling, cancel, embeddings=images)
-                try:
-                    for token in gen:
-                        if token is None:
-                            yield "ping", None
-                            continue
+                while n < max_new and not cancel.is_set():
+                    seg, wrap_reasoning = [], False
+                    gen = self.engine.generate(prompt, max_new - n, sampling, cancel,
+                                               embeddings=images if not recovery_count else None)
+                    try:
+                        for token in gen:
+                            if token is None:
+                                yield "ping", None
+                                continue
+                            n += 1
+                            if token in self.stop_ids:
+                                finish = "stop"
+                                break
+                            raw_ids.append(token)
+                            seg.append(token)
+                            reasoning_n += parser.state == "reasoning"
+                            run_len = run_len + 1 if token == run_tok else 1
+                            run_tok = token
+                            if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                if (self.reasoning_loop_recovery in (True, "recover") and not recovery_count
+                                        and parser.state == "reasoning" and not images and not parser.buf
+                                        and not detok.pending()):
+                                    wrap_reasoning = True
+                                else:
+                                    repeated = True
+                                break
+                            for event in parser.feed(detok.push(token)):
+                                if event.kind == "reasoning" and self.reasoning_loop_recovery:
+                                    reasoning_text += event.text or ""
+                                if event.kind == "content":
+                                    event.text = stops.push(event.text)
+                                    if not event.text:
+                                        continue
+                                self._note(n, [event], state)
+                                yield "event", event
+                            if stops.hit is not None:
+                                finish = "stop"
+                                break
+                            if self.repeat_stop_tokens and n >= next_cycle_check:
+                                next_cycle_check = n + 128
+                                period = _periodic_token_loop(raw_ids)
+                                if period:
+                                    if (self.reasoning_loop_recovery in (True, "recover") and not recovery_count
+                                            and parser.state == "reasoning" and not images and not parser.buf
+                                            and not detok.pending()):
+                                        wrap_reasoning = True
+                                        looped_period = period
+                                    else:
+                                        looped_period = period
+                                    break
+                            if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                    and n >= next_loop_check and not parser.buf and not detok.pending()):
+                                next_loop_check = n + LOOP_CHECK_EVERY
+                                repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                if repeat_coverage >= LOOP_COVERAGE:
+                                    if self.reasoning_loop_recovery == "stop" or images:
+                                        looped_reasoning = True
+                                    else:
+                                        wrap_reasoning = True
+                                    break
+                    finally:
+                        gen.close()
+                    if not wrap_reasoning or cancel.is_set():
+                        break
+                    extra = self.tok.encode(DEEPSEEK_REASONING_WRAP_UP, parse_special=True)
+                    if max_new - n - len(extra) < 1 or len(prompt) + len(seg) + len(extra) >= self.reported_ctx():
+                        looped_reasoning = True
+                        break
+                    recovery_count += 1
+                    print(f"[strata] DeepSeek reasoning loop detected at {n} tokens "
+                          f"(period={looped_period}, coverage={repeat_coverage:.3f}); closing </think> to answer",
+                          flush=True)
+                    looped_period = 0
+                    for t in extra:
                         n += 1
-                        if token in self.stop_ids:
-                            finish = "stop"
-                            break
-                        reasoning_n += parser.state == "reasoning"
-                        for event in parser.feed(detok.push(token)):
+                        raw_ids.append(t)
+                        for event in parser.feed(detok.push(t)):
                             if event.kind == "content":
                                 event.text = stops.push(event.text)
                                 if not event.text:
                                     continue
                             self._note(n, [event], state)
                             yield "event", event
-                        if stops.hit is not None:
-                            finish = "stop"
-                            break
-                finally:
-                    gen.close()
+                    if stops.hit is not None:
+                        finish = "stop"
+                        break
+                    prompt = prompt + seg + extra
+                    run_tok, run_len = None, 0
+                    next_cycle_check = n + 512
+                    next_temp = max(1.0, float(sampling.get("temperature") or 0))
+                    next_pp = max(1.0, float(sampling.get("presence_penalty") or 0))
+                    next_topk = 0 if sampling.get("top_k") == 1 else sampling.get("top_k", 0)
+                    sampling = {**sampling, "temperature": next_temp, "presence_penalty": next_pp,
+                                "top_k": next_topk, "seed": _RNG.randrange(1, 1 << 63)}
                 if cancel.is_set():
                     finish = "cancelled"
+                elif repeated:
+                    print(f"[strata] DeepSeek reply repeated one token ({self.tok.decode([run_tok])!r}) "
+                          f"{run_len} times in a row at {n} tokens: ended as \"length\"", flush=True)
+                elif looped_period:
+                    print(f"[strata] DeepSeek reply entered a {looped_period}-token repetition cycle at "
+                          f"{n} tokens: ended as \"length\"", flush=True)
+                elif looped_reasoning:
+                    print(f"[strata] DeepSeek reasoning repeated passages (coverage={repeat_coverage:.3f}) at "
+                          f"{n} tokens: ended as \"length\"", flush=True)
                 for event in parser.finish(finish):
                     yield "event", event
                 held = stops.flush()
