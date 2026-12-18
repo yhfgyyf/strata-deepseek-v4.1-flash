@@ -21,6 +21,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#include <malloc.h>
 #endif
 
 namespace strata::models::deepseek41 {
@@ -103,7 +105,15 @@ public:
         if (!e.data) { e.data = slot(); ++allocated_; }
         e.key = key; e.age = ++tick_; std::memcpy(e.data, data, page_bytes);
     }
-    ~PageCache() { for (void* c : chunks_) std::free(c); }
+    ~PageCache() {
+        for (void* c : chunks_) {
+#ifdef _WIN32
+            _aligned_free(c);
+#else
+            std::free(c);
+#endif
+        }
+    }
     PageCache(const PageCache&) = delete;
     PageCache& operator=(const PageCache&) = delete;
     uint64_t owned() const { return entries_.capacity() * sizeof(PageEntry) + allocated_ * (page_bytes + 32); }
@@ -117,7 +127,11 @@ private:
     uint8_t* slot() {
         constexpr size_t chunk = 2u << 20;
         if (used_ == chunk / page_bytes || chunks_.empty()) {
+#ifdef _WIN32
+            void* c = _aligned_malloc(chunk, chunk);
+#else
             void* c = std::aligned_alloc(chunk, chunk);
+#endif
             if (!c) throw std::bad_alloc();
 #if defined(__linux__)
             ::madvise(c, chunk, MADV_HUGEPAGE);
