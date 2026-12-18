@@ -213,6 +213,7 @@ target_compile_options(strata_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/W4>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/bigobj>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/Zc:preprocessor>
   $<$<COMPILE_LANGUAGE:HIP>:-Wall>
   $<$<COMPILE_LANGUAGE:HIP>:-Wextra>)
 if(STRATA_WERROR)
@@ -1310,7 +1311,8 @@ if(STRATA_NATIVE_EXPERTS)
     target_compile_options(strata_deepseek41_indexer_mx PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_120a,code=sm_120a>
       $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8>
-      $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/bigobj>)
+      $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/bigobj>
+      $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/Zc:preprocessor>)
     target_sources(strata_deepseek41_kernels PRIVATE $<TARGET_OBJECTS:strata_deepseek41_indexer_mx>)
     # Fixed upstream CAKE sources, standalone CUDA; no Python/TVM dependency.
     add_library(strata_deepseek41_cake OBJECT src/kernels/cuda/deepseek41_cake.cu
@@ -1327,7 +1329,8 @@ if(STRATA_NATIVE_EXPERTS)
     target_compile_options(strata_deepseek41_cake PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_120a,code=sm_120a>
       $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8>
-      $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/bigobj>)
+      $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/bigobj>
+      $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/Zc:preprocessor>)
     target_sources(strata_deepseek41_kernels PRIVATE $<TARGET_OBJECTS:strata_deepseek41_cake>)
     target_link_libraries(strata_deepseek41_kernels PUBLIC strata_deepseek41_model CUDA::cudart PRIVATE strata_kernels)
     target_include_directories(strata_deepseek41_kernels PRIVATE third_party/ggml)
