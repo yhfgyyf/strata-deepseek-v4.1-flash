@@ -58,8 +58,10 @@
 
 容量按主模型 GGUF 和 Engram 文件的十进制 GB 统计，不含 DSpark 与 mmproj。上表单卡 1017 GSQ-RCO 配置使用四个主分片和一个外置 Engram 文件，五个文件需放在同一目录；1214 GSQ-RCO-Uncensored 使用七分片 PLE 布局（内含 `per_layer_token_embd`）并兼容其原版 BF16 DSpark（启动自动转为 Q8_0）与 BF16 mmproj。
 
-- **DSpark**：[Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
-- **mmproj**：[Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/mmproj-BF16.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
+- **DSpark（1214）**：[Hugging Face](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/blob/e16033bb865f15aa492b7ab4a8d97c23ed5d88a3/DeepSeek-V4.1-Flash-1214-DSpark.gguf)
+- **mmproj（1214）**：[Hugging Face](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/blob/e16033bb865f15aa492b7ab4a8d97c23ed5d88a3/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf)
+- **DSpark（1017）**：[Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
+- **mmproj（1017）**：[Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/mmproj-BF16.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
 
 ## 测试机器
 
@@ -123,16 +125,20 @@ cd strata-deepseek-v4.1-flash
 
 浏览器会打开 **http://127.0.0.1:30010** 管理页。选择模型和存放目录，点**Use model paths**保存，再查看准备计划并点**Set up and start**。工具会创建独立 Python 环境、编译引擎、续传缺少的文件并校验 SHA256；也可以直接填写已有文件路径。页面提供启停、进度、日志和聊天入口。
 
-终端或 AI 可使用非交互命令：
+终端或 AI 可使用非交互命令（支持 1214 与 1017 全部变体）：
 
 ```bash
-./start.sh configure --model GSQ-RCO-IQ2_XS --data-dir /path/to/models
+# 1214 七分片 PLE（默认推荐，托管在 Hugging Face / HF Mirror）
+./start.sh configure --model GSQ-RCO-IQ2_XS-1214-Uncensored --data-dir /path/to/models --source huggingface
 ./start.sh plan --json
 ./start.sh launch --yes --json
 # 后续：./start.sh start | status | stop | logs
+
+# 1017 原版 GSQ-RCO（支持 ModelScope / Hugging Face / HF Mirror）
+./start.sh configure --config config.1017.json --model GSQ-RCO-IQ2_XS --data-dir /path/to/models
 ```
 
-Uncensored 使用独立配置。运行 `./start.sh configure --config config.uncensored.json --model GSQ-RCO-IQ2_XS-Uncensored --data-dir /path/to/models --source huggingface`，后续命令均带 `--config config.uncensored.json`。
+若手动编辑示例配置使用 1214 模型，请基于 [examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json](examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json)（`variant` 设为 `GSQ-RCO-IQ2_XS-1214-Uncensored`，配套 1214 的 DSpark/mmproj 与 `data/dspark-costs-rtxpro6000-1214.txt`）；1017 Uncensored 可用 `--config config.uncensored.json --model GSQ-RCO-IQ2_XS-Uncensored --source huggingface`。
 
 默认从 ModelScope 下载；可明确指定 `--source huggingface` 或 `--source hf-mirror`，都必须通过同一组摘要校验。管理页仅监听本机，下载中断保留断点，启停仅针对本工具创建的服务。API 与原有 Web 聊天默认使用 **30011** 端口。原 `serve_experimental.py --config FILE` 入口继续可用。
 

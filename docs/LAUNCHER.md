@@ -8,9 +8,9 @@ Run from the repository root:
 
 The management page opens at `http://127.0.0.1:30010/` even before a model is installed. The page is in English. Select the model, download source and storage directory. **Use model paths** fills and saves the selected pack's paths; advanced fields also accept existing files. Inspect **Review setup plan**, then use **Set up and start** or **Set up only**. Once installed, **Start model** starts the service without rebuilding or downloading. **Open chat** opens the existing chat/monitor page after the service is ready.
 
-The runtime target remains Linux x86-64, Python 3.10+, CMake 3.24+, a C++20 compiler, CUDA 13.2 and one RTX PRO 6000 Blackwell 96GB with the documented host-memory configuration. The manager checks prerequisites; it does not install system tools/drivers, change huge-page policy or stop competing workloads. Native startup still requires CPU 8, 40 registered expert blocks and 100% huge-page backing. This launcher does not change chunk size or model arithmetic.
+The launcher supports Linux x86-64 and Windows x64 (CUDA 13.2, SM89/SM120). Prebuilt release installers bundle the native engine and CUDA runtime libraries (plus embedded Python on Windows); building from source requires Python 3.10+, CMake 3.24+, a C++20 compiler, and CUDA 13.2. On Linux, single-GPU starter runs retain 40 registered expert blocks and 100% 2 MiB huge-page backing; on Windows, ordinary block-pinned pages are used by default.
 
-The chat page defaults to greedy decoding (temperature 0), matching this profile's DSpark adaptive verification. Nonzero temperatures are unsupported in this mode; if this browser has older saved sampling settings, set Temperature to 0 before chatting.
+Default sampling is temperature `1.0` (`top_p=0.95`) with GPU Top-64 / Markov sampling and stochastic DSpark adaptive verification; temperature `0` selects greedy decoding.
 
 ## Commands
 
@@ -25,9 +25,16 @@ All commands accept `--config FILE` (default `config.local.json`) and `--json`. 
 ./start.sh stop --json
 ```
 
-Supported model selections are `GSQ-RCO-IQ2_XS`, `GSQ-RCO-IQ2_XS-Uncensored`, `UD-Q2_K_XL` and `UD-IQ3_XXS`. The Uncensored option uses AtomicChat's pinned IQ2_XS shards, the original GSQ Engram, and the original 1017 DSpark/mmproj. Both GSQ variants use the publisher’s 60 KiB `exp_probs_b_vl.f32` next to the configured mmproj for image routing. The two UD variants read these rows from their main shards. The Uncensored shard filenames match the original GSQ pack, so the default model/runtime directories and API alias are separate. Full verification selects the appropriate fourth-shard digest.
+Supported model selections are `GSQ-RCO-IQ2_XS-1214-Uncensored`, `GSQ-RCO-IQ2_XS`, `GSQ-RCO-IQ2_XS-Uncensored`, `UD-Q2_K_XL` and `UD-IQ3_XXS`. `GSQ-RCO-IQ2_XS-1214-Uncensored` uses AtomicChat's pinned 1214 seven-shard PLE layout (with embedded Engram and backbone image router), 1214 BF16 DSpark (converted to Q8_0 at load time), 1214 BF16 mmproj, and `data/dspark-costs-rtxpro6000-1214.txt`. The 1017 `GSQ-RCO-IQ2_XS-Uncensored` option uses AtomicChat's pinned 1017 four-shard IQ2_XS files, the original GSQ Engram, and the original 1017 DSpark/mmproj. Both 1017 four-shard GSQ variants use the publisher’s 60 KiB `exp_probs_b_vl.f32` next to the configured mmproj for image routing, while 1214 and UD variants read image-router rows from their main shards.
 
-To prepare a separate Uncensored configuration:
+To prepare a 1214 Uncensored configuration:
+
+```bash
+./start.sh configure --model GSQ-RCO-IQ2_XS-1214-Uncensored --data-dir /path/to/models --source huggingface
+./start.sh plan --json
+```
+
+To prepare a separate 1017 Uncensored configuration:
 
 ```bash
 ./start.sh configure --config config.uncensored.json --model GSQ-RCO-IQ2_XS-Uncensored --data-dir /path/to/models --source huggingface

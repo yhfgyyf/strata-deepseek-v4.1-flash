@@ -58,8 +58,10 @@ The L20 profile uses SM89, P2P, 40 ordinary-page pinned blocks per GPU and the s
 
 Sizes are decimal GB of the main GGUF files and Engram file, excluding DSpark and mmproj. The single-card 1017 GSQ-RCO configurations above use four main shards plus the external Engram file (keep all five together); 1214 GSQ-RCO-Uncensored uses a seven-shard PLE layout (with `per_layer_token_embd` inside the shards) and accepts its original BF16 DSpark (converted to Q8_0 at load time) and BF16 mmproj.
 
-- **DSpark**: [Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
-- **mmproj**: [Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/mmproj-BF16.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
+- **DSpark (1214)**: [Hugging Face](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/blob/e16033bb865f15aa492b7ab4a8d97c23ed5d88a3/DeepSeek-V4.1-Flash-1214-DSpark.gguf)
+- **mmproj (1214)**: [Hugging Face](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/blob/e16033bb865f15aa492b7ab4a8d97c23ed5d88a3/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf)
+- **DSpark (1017)**: [Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
+- **mmproj (1017)**: [Hugging Face](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/mmproj-BF16.gguf) · [ModelScope](https://modelscope.cn/models/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/files)
 
 ## Machine
 
@@ -123,16 +125,20 @@ cd strata-deepseek-v4.1-flash
 
 The local management page opens at **http://127.0.0.1:30010**. Choose a model and storage directory, click **Use model paths** to save its paths, inspect the download plan, then select **Set up and start**. It creates a private Python environment, builds the engine, resumes missing downloads and verifies SHA256. Existing files can be selected in the same page. Start/stop, progress, logs and the chat link remain available there.
 
-For a terminal or AI agent:
+For a terminal or AI agent (supports both 1214 and 1017 packs):
 
 ```bash
-./start.sh configure --model GSQ-RCO-IQ2_XS --data-dir /path/to/models
+# 1214 7-shard PLE (hosted on Hugging Face / HF Mirror)
+./start.sh configure --model GSQ-RCO-IQ2_XS-1214-Uncensored --data-dir /path/to/models --source huggingface
 ./start.sh plan --json
 ./start.sh launch --yes --json
 # Later: ./start.sh start | status | stop | logs
+
+# 1017 GSQ-RCO (ModelScope / Hugging Face / HF Mirror)
+./start.sh configure --config config.1017.json --model GSQ-RCO-IQ2_XS --data-dir /path/to/models
 ```
 
-For Uncensored, run `./start.sh configure --config config.uncensored.json --model GSQ-RCO-IQ2_XS-Uncensored --data-dir /path/to/models --source huggingface` and pass `--config config.uncensored.json` to subsequent commands.
+For manual 1214 configs, start from [examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json](examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json) (`"variant": "GSQ-RCO-IQ2_XS-1214-Uncensored"`, paired with the 1214 DSpark/mmproj and `data/dspark-costs-rtxpro6000-1214.txt`). For 1017 Uncensored, run `./start.sh configure --config config.uncensored.json --model GSQ-RCO-IQ2_XS-Uncensored --data-dir /path/to/models --source huggingface` and pass `--config config.uncensored.json` to subsequent commands.
 
 Downloads default to ModelScope; `--source huggingface` and `--source hf-mirror` are explicit alternatives with the same required hashes. The manager stays on localhost, preserves interrupted downloads and controls only its own service. The API and existing web chat use port **30011** by default. The original `serve_experimental.py --config FILE` entry remains supported.
 

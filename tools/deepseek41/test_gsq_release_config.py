@@ -188,6 +188,10 @@ class GsqReleaseConfigTests(unittest.TestCase):
             self.assertIn("main.7 " + digests[6], proof.read_text())
             with patch.object(hash_proof, "verify", side_effect=AssertionError("unnecessary full rehash")):
                 startup_assets.prepare(cfg)
+        wrong = dict(cfg_in, variant="GSQ-RCO-IQ2_XS-Uncensored")
+        p.write_text(json.dumps(wrong))
+        with self.assertRaisesRegex(ValueError, "GSQ-RCO-IQ2_XS-1214-Uncensored"):
+            load_config(p)
 
     def test_uncensored_proof_uses_exact_fourth_shard_and_preserves_original(self):
         paths = {"main": self.files[0]}

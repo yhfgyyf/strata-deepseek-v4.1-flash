@@ -2,7 +2,7 @@
 
 `./start.sh` manages `config.local.json` by default. Select an existing file with `./start.sh gui --config FILE`; the same `--config FILE` works for `plan`, `install`, `start`, `status`, `stop`, `logs` and `doctor`. The management page can edit DeepSeek paths and settings while its service is stopped. It preserves unedited fields and creates a timestamped private backup before saving. The chat page's inherited generic `/config` editor is separate and is not used for DeepSeek configuration. See [management commands](LAUNCHER.md).
 
-[UD-Q2_K_XL](../examples/rtxpro6000.ud-q2-k-xl.json), [UD-IQ3_XXS](../examples/rtxpro6000.ud-iq3-xxs.json), [GSQ-RCO-IQ2_XS](../examples/rtxpro6000.gsq-rco-iq2-xs.json) and [GSQ-RCO-IQ2_XS-Uncensored](../examples/rtxpro6000.gsq-rco-iq2-xs-uncensored.json) use `tools/deepseek41/serve_experimental.py --config FILE`. `rtxpro6000.experimental.json` is a compatibility copy of the Q2_K_XL example.
+[GSQ-RCO-IQ2_XS-1214-Uncensored](../examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json), [UD-Q2_K_XL](../examples/rtxpro6000.ud-q2-k-xl.json), [UD-IQ3_XXS](../examples/rtxpro6000.ud-iq3-xxs.json), [GSQ-RCO-IQ2_XS](../examples/rtxpro6000.gsq-rco-iq2-xs.json) and [GSQ-RCO-IQ2_XS-Uncensored](../examples/rtxpro6000.gsq-rco-iq2-xs-uncensored.json) use `tools/deepseek41/serve_experimental.py --config FILE`. `rtxpro6000.experimental.json` is a compatibility copy of the Q2_K_XL example.
 
 ## Fixed starter settings
 
@@ -28,7 +28,7 @@
 
 ## JSON fields
 
-Required: `engine`, `variant`, `model` (first shard), `draft`, `tokenizer`. `variant` is `UD-IQ3_XXS`, `UD-Q2_K_XL`, `GSQ-RCO-IQ2_XS` or `GSQ-RCO-IQ2_XS-Uncensored`. GSQ-RCO requires all four main shards and `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` beside the first shard. The example paths must be edited before use.
+Required: `engine`, `variant`, `model` (first shard), `draft`, `tokenizer`. `variant` is `GSQ-RCO-IQ2_XS-1214-Uncensored`, `UD-IQ3_XXS`, `UD-Q2_K_XL`, `GSQ-RCO-IQ2_XS` or `GSQ-RCO-IQ2_XS-Uncensored`. `GSQ-RCO-IQ2_XS-1214-Uncensored` requires all seven 1214 PLE shards (`DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf` .. `00007`), `DeepSeek-V4.1-Flash-1214-DSpark.gguf`, and optionally `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (no external Engram or `exp_probs_b_vl.f32`). The 1017 GSQ-RCO variants require all four main shards and `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` beside the first shard. The example paths must be edited before use.
 
 All four profiles set `vision: true` and supply the 1017 BF16 `mmproj`. Older GSQ configs that omit `vision` keep their text-only behavior. For UD, omitting `vision` enables images when `mmproj` is set. An explicit `vision: false` disables image input for any variant. The two UD models read their image-router rows from the main shards. The two GSQ models read the publisher’s 61,440-byte `exp_probs_b_vl.f32` beside the configured mmproj. Startup verifies its SHA256 and writes a separate proof in `runtime_dir`. With image input disabled, keeping `mmproj` still reserves the projector memory.
 

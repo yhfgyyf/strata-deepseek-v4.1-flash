@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "strata/models/deepseek41/gsq_rco_1214_digests.hpp"
 #include "strata/models/deepseek41/vision.hpp"
 #include "strata/models/deepseek41/integrity.hpp"
 #include <algorithm>
@@ -67,7 +68,8 @@ std::vector<float> vision_forward(WeightBank& weights,VisionWork& w,const std::v
 std::vector<float> encode_vision(const std::string& mmproj,const std::vector<float>& patches,int h,int w,Arithmetic arithmetic,std::string capture_path,std::string integrity) {
     auto model=Model::vision_only(mmproj);
     const bool modern=model->file(false,true).get("clip.projector_type")->s=="deepseek41v";
-    require_integrity(integrity,"vision",mmproj,modern?"9a1ef7c40d0d702c7ed8c5f863f60abae64091387ba3fce0ad19ce9beeda3bf9":"");
+    const bool is_1214=mmproj.find("1214")!=std::string::npos;
+    require_integrity(integrity,"vision",mmproj,is_1214?gsq_rco_1214_vision_sha256:(modern?"9a1ef7c40d0d702c7ed8c5f863f60abae64091387ba3fce0ad19ce9beeda3bf9":""));
     Stream stream;cublasHandle_t blas=nullptr;
     if(cublasCreate(&blas)!=CUBLAS_STATUS_SUCCESS||cublasSetStream(blas,stream.value)!=CUBLAS_STATUS_SUCCESS||cublasSetMathMode(blas,CUBLAS_PEDANTIC_MATH)!=CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("DeepSeek standalone vision cuBLAS");

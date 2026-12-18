@@ -112,6 +112,9 @@ def load_config(path):
             prefix = "DeepSeek-V4.1-Flash-1017-" + (GSQ_VARIANT if variant in GSQ_VARIANTS else variant)
             shards = 6 if gsq_ple_model(cfg) else 4 if variant in GSQ_VARIANTS else 7
         if Path(cfg["model"]).name != prefix + f"-00001-of-{shards:05d}.gguf":
+            if variant != GSQ_1214_UNCENSORED_VARIANT and Path(cfg["model"]).name.startswith("DeepSeek-V4.1-Flash-1214-"):
+                raise ValueError('model names a 1214 checkpoint; set "variant": "' + GSQ_1214_UNCENSORED_VARIANT +
+                                 '" (see examples/rtxpro6000.gsq-rco-iq2-xs-uncensored-1214.json)')
             count = "six" if shards == 6 else "four" if shards == 4 else "seven"
             raise ValueError("model must name the first of the " + count + " " + variant + " shards")
         for i in range(1, shards + 1):
