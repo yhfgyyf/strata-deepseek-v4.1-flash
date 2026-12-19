@@ -44,6 +44,7 @@ public:
     // upload stream so retiring unused speculation cannot stall compute.
     void retire_unused(size_t sequence);
     void finish();
+    size_t active_slots() const { return active_slots_; }
     // Called by the execution owner after abandoning this generation. Drain
     // every reader before reusing slots; retain the issuer thread and affinity.
     void cancel(cudaStream_t dequant,cudaStream_t reader);

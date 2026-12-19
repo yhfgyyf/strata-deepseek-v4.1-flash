@@ -803,11 +803,12 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
                 for(size_t seq:leases)expert_pipeline->release(seq,stream.value);
                 leases.clear();
             };
+            const size_t ring_slots=expert_pipeline->active_slots();
             for(size_t i=0;i<cold.size();++i){
+                const size_t sequence=prefetch_active?prefetch_positions[layer][cold[i]->expert]:i;
                 const int need_entries=(static_cast<int>(cold[i]->rows.size())+7)/8;
-                if(!leases.empty()&&(leases.size()==lease_batch||bcnt+need_entries>48))flush_cold();
-                size_t sequence=i;
-                if(prefetch_active){sequence=prefetch_positions[layer][cold[i]->expert];retire_expert_prefetch(sequence,stats);}
+                if(!leases.empty()&&(leases.size()==lease_batch||bcnt+need_entries>48||sequence-leases.front()>=ring_slots))flush_cold();
+                if(prefetch_active)retire_expert_prefetch(sequence,stats);
                 const uint8_t* blob;
                 {prefill::LedgerScope wait_trace(options.trace,"ds41.expert.issuer.wait");blob=expert_pipeline->wait(sequence,stream.value);}
                 add_ws(*cold[i],blob);
@@ -910,10 +911,11 @@ void Runtime::Impl::moe(int layer,int tokens,Workspace& w,ExecutionStats& stats,
             for(size_t sequence:leases)expert_pipeline->release(sequence,stream.value);
             leases.clear();batch=FusedMoeBatch{};rows=0;
         };
+        const size_t ring_slots=expert_pipeline->active_slots();
         for(size_t i=0;i<cold.size();++i){const auto& g=*cold[i];
-            if(!leases.empty()&&(leases.size()==lease_batch||g.expert-batch.e0>=kFusedMoeBatch))flush();
-            size_t sequence=i;
-            if(prefetch_active){sequence=prefetch_positions[layer][g.expert];retire_expert_prefetch(sequence,stats);}
+            const size_t sequence=prefetch_active?prefetch_positions[layer][g.expert]:i;
+            if(!leases.empty()&&(leases.size()==lease_batch||g.expert-batch.e0>=kFusedMoeBatch||sequence-leases.front()>=ring_slots))flush();
+            if(prefetch_active)retire_expert_prefetch(sequence,stats);
             const uint8_t* blob;
             {prefill::LedgerScope wait_trace(options.trace,"ds41.expert.issuer.wait");blob=expert_pipeline->wait(sequence,stream.value);}
             if(leases.empty())batch.e0=g.expert;
@@ -1150,9 +1152,10 @@ void Runtime::Impl::moe_dual_prefill(int layer,int n0,int n1,const void* x0_bf16
             for(size_t seq:leases)expert_pipeline->release(seq,stream.value);
             leases.clear();b0=FusedMoeBatch{};b1=FusedMoeBatch{};r0=r1=0;
         };
+        const size_t ring_slots=expert_pipeline->active_slots();
         for(int e:cold_ids){
-            if(!leases.empty()&&(leases.size()==lease_batch||e-b0.e0>=kFusedMoeBatch))flush();
             const size_t seq=prefetch_positions[layer][e];
+            if(!leases.empty()&&(leases.size()==lease_batch||e-b0.e0>=kFusedMoeBatch||seq-leases.front()>=ring_slots))flush();
             retire_expert_prefetch(seq,stats);
             const uint8_t* blob;
             {prefill::LedgerScope wt(options.trace,"ds41.expert.issuer.wait");blob=expert_pipeline->wait(seq,stream.value);}
