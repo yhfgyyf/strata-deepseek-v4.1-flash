@@ -362,10 +362,79 @@ void unused_reclaim_without_compute_dependency(){
     for(int slot=0;slot<slots;++slot)for(int i=payload;i<stride;++i)need(guards[slot*stride+i]==0xa5,"unused raw tail guard");
     std::cout<<"UNUSED_UPLOAD_STREAM_RECLAIM_DELAYED_READER_WRAP_SOURCE_LEASE_PASS\n";
 }
+void sparse_batch_bounded_by_active_slots(){
+    // Regression for Issue #4: ring capacity (e.g. 56 slots at ring_mib=1024) smaller than kFusedMoeBatch (64)
+    // must flush held leases before retiring/waiting on sequences >= leases.front() + active_slots().
+    constexpr int slots=56,stride=4096,payload=4000,jobs=256;
+    constexpr size_t lease_batch=16,fused_batch=64;
+    strata::core::DeviceArena arena(slots*stride+256);auto* raw=static_cast<uint8_t*>(arena.alloc(slots*stride));
+    auto* failures=static_cast<int*>(arena.alloc(256));d::Pinned source(jobs*stride),scratch(slots*stride);
+    d::Stream upload,reader;d::ExpertPipeline pipeline(raw,scratch,stride,slots,upload.value);
+    need(pipeline.active_slots()==static_cast<size_t>(slots),"initial active_slots mismatch");
+    d::gpu_check(cudaMemset(raw,0xa5,slots*stride));d::gpu_check(cudaMemset(failures,0,256));
+    d::gpu_check(cudaStreamSynchronize(nullptr));
+    std::vector<d::ExpertPipeline::Upload> plan;plan.reserve(jobs);
+    for(int i=0;i<jobs;++i){std::memset(source.data+i*stride,int(73+i),payload);plan.push_back({source.data+i*stride,payload});}
+    // Selected sequences span 56..63 from leases.front() while leases.size() < 16 and expert delta < 64.
+    const std::vector<size_t> selected{0,5,10,15,20,56,58,60,115,120,176,200,255};
+    std::vector<bool> wanted(jobs,false);
+    for(size_t s:selected)wanted[s]=true;
+    pipeline.start(1,std::move(plan));
+    need(pipeline.active_slots()==static_cast<size_t>(slots),"full-ring active_slots mismatch");
+    std::vector<size_t> unused;
+    for(size_t i=0;i<static_cast<size_t>(jobs);++i)if(!wanted[i])unused.push_back(i);
+    const auto dropped=pipeline.discard(unused);
+    std::vector<bool> discarded(jobs,false);
+    for(size_t s:dropped)discarded[s]=true;
+    size_t cursor=0,flushes=0;
+    std::vector<size_t> leases;
+    size_t e0=0;
+    auto flush=[&]{
+        if(leases.empty())return;
+        for(size_t seq:leases)pipeline.release(seq,reader.value);
+        leases.clear();++flushes;
+    };
+    const size_t ring_slots=pipeline.active_slots();
+    for(size_t seq:selected){
+        if(!leases.empty()&&(leases.size()==lease_batch||seq-e0>=fused_batch||seq-leases.front()>=ring_slots))flush();
+        while(cursor<seq){
+            if(!discarded[cursor])pipeline.retire_unused(cursor);
+            ++cursor;
+        }
+        const auto* blob=pipeline.wait(seq,reader.value);
+        check_raw<<<1,256,0,reader.value>>>(blob,uint8_t(73+seq),payload,failures);
+        d::gpu_check(cudaGetLastError());
+        if(leases.empty())e0=seq;
+        leases.push_back(seq);
+        cursor=seq+1;
+    }
+    flush();
+    while(cursor<static_cast<size_t>(jobs)){
+        if(!discarded[cursor])pipeline.retire_unused(cursor);
+        ++cursor;
+    }
+    pipeline.finish();
+    // Verify active_slots() tracks bounded decode span and resets cleanly on full-ring generation.
+    pipeline.start(2,4,payload,[](size_t,uint8_t* dst){std::memset(dst,1,payload);},8);
+    need(pipeline.active_slots()==8,"bounded active_slots mismatch");
+    for(int i=0;i<4;++i){pipeline.wait(i,reader.value);pipeline.release(i,reader.value);}
+    pipeline.finish();
+    pipeline.start(3,2,payload,[](size_t,uint8_t* dst){std::memset(dst,2,payload);});
+    need(pipeline.active_slots()==static_cast<size_t>(slots),"reset active_slots mismatch");
+    for(int i=0;i<2;++i){pipeline.wait(i,reader.value);pipeline.release(i,reader.value);}
+    pipeline.finish();
+    d::gpu_check(cudaStreamSynchronize(reader.value));
+    int bad=0;d::gpu_check(cudaMemcpy(&bad,failures,4,cudaMemcpyDeviceToHost));
+    need(!bad,"sparse active_slots batching payload mismatch");
+    need(flushes>=5,"expected flushes bounded by active_slots");
+    std::vector<uint8_t> guards(slots*stride);d::gpu_check(cudaMemcpy(guards.data(),raw,guards.size(),cudaMemcpyDeviceToHost));
+    for(int slot=0;slot<slots;++slot)for(int i=payload;i<stride;++i)need(guards[slot*stride+i]==0xa5,"sparse batch raw tail guard");
+    std::cout<<"SPARSE_BATCH_BOUNDED_BY_ACTIVE_SLOTS_PASS flushes="<<flushes<<'\n';
+}
 }
 int main(int argc,char** argv){try {
     cancelled_generation_reuse();
-    run(1000,0);run(0,1000);run(100,300);failure_and_cancel();raw_cache_reuse_and_prefill_fence();verification_cache_reserved_slots();direct_variable_sources();discard_unissued_direct();unused_reclaim_without_compute_dependency();
+    run(1000,0);run(0,1000);run(100,300);failure_and_cancel();raw_cache_reuse_and_prefill_fence();verification_cache_reserved_slots();direct_variable_sources();discard_unissued_direct();unused_reclaim_without_compute_dependency();sparse_batch_bounded_by_active_slots();
     if(argc==2)real_direct_sources(argv[1]);
     std::cout<<"EXPERT_ISSUER_GENERATION_WRAP_DELAY_RAW_GUARD_CANCEL_FAILURE_PASS\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
